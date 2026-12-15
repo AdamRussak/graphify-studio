@@ -38,6 +38,127 @@ function resolveForegroundColor(): string {
   return '#e2e8f0';
 }
 
+function isLightThemeActive(): boolean {
+  if (typeof document === 'undefined') return false;
+  return (
+    document.documentElement.classList.contains('light') ||
+    document.documentElement.dataset.theme === 'light'
+  );
+}
+
+function getEdgePalette(edgeCount: number, light: boolean): {
+  extractedColor: string;
+  inferredColor: string;
+  extractedSize: number;
+  inferredSize: number;
+  highlightExtracted: string;
+  highlightInferred: string;
+} {
+  let extAlpha = 0.42;
+  let infAlpha = 0.55;
+  let extSize = 1.1;
+  let infSize = 0.9;
+
+  if (edgeCount > 2500) {
+    extAlpha = light ? 0.08 : 0.06;
+    infAlpha = light ? 0.11 : 0.09;
+    extSize = 0.45;
+    infSize = 0.4;
+  } else if (edgeCount > 600) {
+    extAlpha = light ? 0.18 : 0.14;
+    infAlpha = light ? 0.24 : 0.20;
+    extSize = 0.7;
+    infSize = 0.6;
+  } else if (edgeCount > 200) {
+    extAlpha = light ? 0.28 : 0.24;
+    infAlpha = light ? 0.36 : 0.32;
+    extSize = 0.9;
+    infSize = 0.75;
+  }
+
+  return {
+    extractedColor: light
+      ? `rgba(71, 85, 105, ${extAlpha})`
+      : `rgba(148, 163, 184, ${extAlpha})`,
+    inferredColor: light
+      ? `rgba(217, 119, 6, ${infAlpha})`
+      : `rgba(245, 158, 11, ${infAlpha})`,
+    extractedSize: extSize,
+    inferredSize: infSize,
+    highlightExtracted: light ? '#0284c7' : '#38bdf8',
+    highlightInferred: light ? '#d97706' : '#fbbf24'
+  };
+}
+
+function buildClusterAggregation(
+  allNodes: CompactMacroNode[],
+  allEdges: CompactMacroEdge[],
+  communityLabelMap: Map<string, string>
+): { nodes: CompactMacroNode[]; edges: CompactMacroEdge[] } {
+  const groups = new Map<
+    string,
+    { sumX: number; sumY: number; count: number; degreeSum: number }
+  >();
+  const nodeToComm = new Map<string, string>();
+
+  for (const n of allNodes) {
+    nodeToComm.set(n.id, n.c);
+    const prev = groups.get(n.c);
+    if (prev) {
+      prev.sumX += n.x;
+      prev.sumY += n.y;
+      prev.count += 1;
+      prev.degreeSum += n.d;
+    } else {
+      groups.set(n.c, { sumX: n.x, sumY: n.y, count: 1, degreeSum: n.d });
+    }
+  }
+
+  const clusterNodes: CompactMacroNode[] = [];
+  for (const [cid, grp] of groups.entries()) {
+    const labelBase = communityLabelMap.get(cid) ?? `Community ${cid}`;
+    clusterNodes.push({
+      id: `community:${cid}`,
+      l: `${labelBase} (${grp.count})`,
+      c: cid,
+      t: 'community',
+      d: grp.count,
+      x: grp.sumX / grp.count,
+      y: grp.sumY / grp.count
+    });
+  }
+
+  const edgeAgg = new Map<string, { s: string; t: string; count: number; hasInferred: boolean }>();
+  for (const e of allEdges) {
+    const sc = nodeToComm.get(e.s);
+    const tc = nodeToComm.get(e.t);
+    if (!sc || !tc || sc === tc) continue;
+    const key = `${sc}->${tc}`;
+    const prev = edgeAgg.get(key);
+    if (prev) {
+      prev.count += 1;
+      if (e.inf) prev.hasInferred = true;
+    } else {
+      edgeAgg.set(key, {
+        s: `community:${sc}`,
+        t: `community:${tc}`,
+        count: 1,
+        hasInferred: Boolean(e.inf)
+      });
+    }
+  }
+
+  const clusterEdges: CompactMacroEdge[] = Array.from(edgeAgg.values()).map((e) => ({
+    s: e.s,
+    t: e.t,
+    r: 'connects',
+    inf: e.hasInferred ? 1 : undefined,
+    w: e.count
+  }));
+
+  return { nodes: clusterNodes, edges: clusterEdges };
+}
+
 function hasWebGLSupport(): boolean {
   if (typeof document === 'undefined') return false;
   try {
@@ -71,22 +192,33 @@ export function SigmaMapLens({
   const hoveredNodeRef = useRef<string | null>(null);
   const hoveredNeighborsRef = useRef<Set<string>>(new Set());
   const selectedNodeRef = useRef<string | null>(selectedNodeId);
+  const selectedNeighborsRef = useRef<Set<string>>(new Set());
   selectedNodeRef.current = selectedNodeId;
 
   const [selectedCommunities, setSelectedCommunities] = useState<string[]>([]);
+  const [viewPreference, setViewPreference] = useState<'auto' | 'clusters' | 'symbols'>('auto');
   const [includeInferred, setIncludeInferred] = useState(true);
   const [includeRationale, setIncludeRationale] = useState(true);
   const [includeExternal, setIncludeExternal] = useState(true);
   const [loadingProgress, setLoadingProgress] = useState<string | null>(null);
   const [webglError, setWebglError] = useState<string | null>(null);
-  const [graphStats, setGraphStats] = useState<{ nodes: number; edges: number; mode: 'full' | 'supergraph' }>({
+  const [graphStats, setGraphStats] = useState<{
+    nodes: number;
+    edges: number;
+    mode: 'full' | 'supergraph' | 'clusters';
+    rawNodes: number;
+    rawEdges: number;
+  }>({
     nodes: 0,
     edges: 0,
-    mode: 'full'
+    mode: 'full',
+    rawNodes: 0,
+    rawEdges: 0
   });
 
   useEffect(() => {
     setSelectedCommunities([]);
+    setViewPreference('auto');
   }, [workspaceId]);
 
   useEffect(() => {
@@ -94,12 +226,14 @@ export function SigmaMapLens({
     setSelectedCommunities(focusCommunitySignal.id ? [focusCommunitySignal.id] : []);
   }, [focusCommunitySignal]);
 
-  const communityColorMap = useMemo(() => {
-    const map = new Map<string, string>();
+  const { communityColorMap, communityLabelMap } = useMemo(() => {
+    const colorMap = new Map<string, string>();
+    const labelMap = new Map<string, string>();
     for (const c of summary.communities) {
-      map.set(c.id, c.color);
+      colorMap.set(c.id, c.color);
+      labelMap.set(c.id, c.label);
     }
-    return map;
+    return { communityColorMap: colorMap, communityLabelMap: labelMap };
   }, [summary.communities]);
 
   const toggleCommunity = (cid: string): void => {
@@ -155,13 +289,34 @@ export function SigmaMapLens({
       }
 
       if (cancelled) return;
-      setGraphStats({ nodes: allNodes.length, edges: allEdges.length, mode });
+
+      const shouldCluster =
+        mode === 'full' &&
+        selectedCommunities.length === 0 &&
+        (viewPreference === 'clusters' || (viewPreference === 'auto' && allNodes.length > 800));
+
+      const displayData = shouldCluster
+        ? buildClusterAggregation(allNodes, allEdges, communityLabelMap)
+        : { nodes: allNodes, edges: allEdges };
+      const effectiveMode: 'full' | 'supergraph' | 'clusters' = shouldCluster ? 'clusters' : mode;
+      const isClusterLike = effectiveMode === 'clusters' || effectiveMode === 'supergraph';
+
+      setGraphStats({
+        nodes: displayData.nodes.length,
+        edges: displayData.edges.length,
+        mode: effectiveMode,
+        rawNodes: allNodes.length,
+        rawEdges: allEdges.length
+      });
 
       const g = new Graph({ multi: false, allowSelfLoops: false, type: 'directed' });
-      for (const n of allNodes) {
+      for (const n of displayData.nodes) {
         if (g.hasNode(n.id)) continue;
         const color = communityColorMap.get(n.c) ?? '#38bdf8';
-        const size = n.t === 'community' ? Math.max(8, Math.min(26, 5 + Math.sqrt(n.d) * 1.4)) : Math.max(3, Math.min(14, 2.5 + Math.log1p(n.d) * 2.1));
+        const size =
+          n.t === 'community'
+            ? Math.max(7, Math.min(26, 5 + Math.sqrt(n.d) * 1.4))
+            : Math.max(3, Math.min(13, 2.5 + Math.log1p(n.d) * 1.9));
         g.addNode(n.id, {
           label: n.l,
           x: n.x,
@@ -174,18 +329,27 @@ export function SigmaMapLens({
         });
       }
 
-      for (const e of allEdges) {
+      const light = isLightThemeActive();
+      const edgePalette = getEdgePalette(displayData.edges.length, light);
+
+      for (const e of displayData.edges) {
         if (e.s === e.t || !g.hasNode(e.s) || !g.hasNode(e.t)) continue;
         if (g.hasEdge(e.s, e.t)) continue;
+        const weightFactor = isClusterLike && e.w ? Math.min(2.4, 0.7 + Math.log1p(e.w) * 0.45) : 1;
         g.addEdge(e.s, e.t, {
           relation: e.r,
           inferred: Boolean(e.inf),
-          size: e.inf ? 0.9 : 1.2,
-          color: e.inf ? 'rgba(245, 158, 11, 0.55)' : 'rgba(148, 163, 184, 0.38)'
+          size: (e.inf ? edgePalette.inferredSize : edgePalette.extractedSize) * weightFactor,
+          color: e.inf ? edgePalette.inferredColor : edgePalette.extractedColor
         });
       }
 
       graphRef.current = g;
+      if (selectedNodeRef.current && g.hasNode(selectedNodeRef.current)) {
+        selectedNeighborsRef.current = new Set(g.neighbors(selectedNodeRef.current));
+      } else {
+        selectedNeighborsRef.current = new Set();
+      }
 
       if (sigmaRef.current) {
         sigmaRef.current.kill();
@@ -201,29 +365,29 @@ export function SigmaMapLens({
       }
 
       try {
+        const denseSymbols = !isClusterLike && displayData.nodes.length > 800;
         const renderer = new Sigma(g, container, {
           renderLabels: true,
           renderEdgeLabels: false,
-          labelDensity: 0.14,
-          labelRenderedSizeThreshold: 6,
+          labelDensity: isClusterLike ? 0.45 : denseSymbols ? 0.08 : 0.18,
+          labelRenderedSizeThreshold: isClusterLike ? 4 : denseSymbols ? 8 : 5,
           zIndex: true,
           allowInvalidContainer: true,
           labelColor: { color: resolveForegroundColor() },
-          defaultEdgeType: 'arrow',
+          defaultEdgeType: displayData.edges.length > 500 ? 'line' : 'arrow',
           nodeReducer: (node, data) => {
             const hovered = hoveredNodeRef.current;
             const selected = selectedNodeRef.current;
+            const activeCenter = hovered ?? (selected && g.hasNode(selected) ? selected : null);
+            const activeNeighbors = hovered ? hoveredNeighborsRef.current : selectedNeighborsRef.current;
             const res = { ...data };
-            if (selected && node === selected) {
-              res.highlighted = true;
-              res.zIndex = 2;
-            }
-            if (hovered) {
-              if (node === hovered || hoveredNeighborsRef.current.has(node)) {
+
+            if (activeCenter) {
+              if (node === activeCenter || activeNeighbors.has(node)) {
                 res.highlighted = true;
                 res.zIndex = 2;
               } else {
-                res.color = 'rgba(100, 116, 139, 0.22)';
+                res.color = light ? 'rgba(148, 163, 184, 0.25)' : 'rgba(100, 116, 139, 0.16)';
                 res.label = '';
                 res.zIndex = 0;
               }
@@ -232,13 +396,17 @@ export function SigmaMapLens({
           },
           edgeReducer: (edge, data) => {
             const hovered = hoveredNodeRef.current;
+            const selected = selectedNodeRef.current;
+            const activeCenter = hovered ?? (selected && g.hasNode(selected) ? selected : null);
             const res = { ...data };
-            if (hovered) {
+            if (activeCenter) {
               const src = g.source(edge);
               const dst = g.target(edge);
-              if (src === hovered || dst === hovered) {
-                res.color = data.inferred ? '#f59e0b' : '#38bdf8';
-                res.size = 2;
+              if (src === activeCenter || dst === activeCenter) {
+                res.color = data.inferred
+                  ? edgePalette.highlightInferred
+                  : edgePalette.highlightExtracted;
+                res.size = 1.8;
                 res.zIndex = 2;
               } else {
                 res.hidden = true;
@@ -249,7 +417,7 @@ export function SigmaMapLens({
         });
 
         renderer.on('clickNode', ({ node }) => {
-          if (mode === 'supergraph' && node.startsWith('community:')) {
+          if (isClusterLike && node.startsWith('community:')) {
             const cid = node.slice('community:'.length);
             setSelectedCommunities([cid]);
             return;
@@ -297,12 +465,20 @@ export function SigmaMapLens({
     includeExternal,
     language,
     folder,
+    viewPreference,
     communityColorMap,
+    communityLabelMap,
     onSelectNode
   ]);
 
   // Refresh highlight when selectedNodeId changes
   useEffect(() => {
+    const g = graphRef.current;
+    if (g && selectedNodeId && g.hasNode(selectedNodeId)) {
+      selectedNeighborsRef.current = new Set(g.neighbors(selectedNodeId));
+    } else {
+      selectedNeighborsRef.current = new Set();
+    }
     sigmaRef.current?.refresh({ skipIndexation: true });
   }, [selectedNodeId]);
 
@@ -395,6 +571,28 @@ export function SigmaMapLens({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginInlineStart: 'auto', flexWrap: 'wrap' }}>
+          {selectedCommunities.length === 0 && summary.stats.communities > 1 && graphStats.mode !== 'supergraph' && (
+            <>
+              <button
+                type="button"
+                className="gs-chip"
+                aria-pressed={graphStats.mode === 'clusters'}
+                onClick={() => setViewPreference('clusters')}
+                title="Group symbols into community clusters"
+              >
+                Clusters
+              </button>
+              <button
+                type="button"
+                className="gs-chip"
+                aria-pressed={graphStats.mode === 'full'}
+                onClick={() => setViewPreference('symbols')}
+                title="Show all individual symbols"
+              >
+                Symbols
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="gs-chip"
@@ -486,7 +684,11 @@ export function SigmaMapLens({
 
         <div className="gs-legend-bar" aria-label="Map summary legend">
           <span>
-            {graphStats.mode === 'supergraph' ? 'Supergraph' : 'Full'}: {graphStats.nodes} nodes · {graphStats.edges} edges
+            {graphStats.mode === 'supergraph'
+              ? `Supergraph: ${graphStats.nodes} clusters`
+              : graphStats.mode === 'clusters'
+                ? `Clusters: ${graphStats.nodes} (${graphStats.rawNodes} symbols)`
+                : `Full: ${graphStats.nodes} nodes · ${graphStats.edges} edges`}
           </span>
           <span style={{ color: 'var(--gs-extracted)' }}>● Extracted</span>
           <span style={{ color: 'var(--gs-inferred)' }}>● Inferred</span>

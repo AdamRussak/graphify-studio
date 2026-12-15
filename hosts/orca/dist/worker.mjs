@@ -6392,6 +6392,38 @@ var COMMUNITY_PALETTE = [
 var MAX_PAGE_BYTES = 44e4;
 var SUPERGRAPH_NODE_THRESHOLD = 5e3;
 var textEncoder = new TextEncoder();
+function hslToHex(hueDeg, satPct, lightPct) {
+  const h = (hueDeg % 360 + 360) % 360;
+  const s = Math.max(0, Math.min(1, satPct / 100));
+  const l = Math.max(0, Math.min(1, lightPct / 100));
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(h / 60 % 2 - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 60) {
+    r = c;
+    g = x;
+  } else if (h < 120) {
+    r = x;
+    g = c;
+  } else if (h < 180) {
+    g = c;
+    b = x;
+  } else if (h < 240) {
+    g = x;
+    b = c;
+  } else if (h < 300) {
+    r = x;
+    b = c;
+  } else {
+    r = c;
+    b = x;
+  }
+  const toHex = (v) => Math.round((v + m) * 255).toString(16).padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
 function communityColor(communityId, index) {
   if (index < COMMUNITY_PALETTE.length) {
     return COMMUNITY_PALETTE[index];
@@ -6400,8 +6432,8 @@ function communityColor(communityId, index) {
   for (let i = 0; i < communityId.length; i += 1) {
     hash = hash * 31 + communityId.charCodeAt(i) >>> 0;
   }
-  const hue = hash % 360;
-  return `hsl(${hue}, 72%, 60%)`;
+  const hue = (Math.round((index - COMMUNITY_PALETTE.length) * 137.508) + hash % 47) % 360;
+  return hslToHex(hue, 72, 60);
 }
 function normalizeConfidence(raw) {
   return raw?.toUpperCase() === "INFERRED" ? "INFERRED" : "EXTRACTED";
@@ -6722,24 +6754,81 @@ var GraphIndex = class _GraphIndex {
       return;
     const commIds = Array.from(this.nodesByCommunity.keys()).sort();
     const commCount = Math.max(1, commIds.length);
-    const ringRadius = Math.max(400, commCount * 65);
+    const goldenAngle = 2.399963229728653;
     const commCenters = /* @__PURE__ */ new Map();
-    commIds.forEach((cid, i) => {
-      const angle = 2 * Math.PI * i / commCount;
-      commCenters.set(cid, {
-        cx: Math.cos(angle) * ringRadius,
-        cy: Math.sin(angle) * ringRadius
+    if (commCount <= 6) {
+      const ringRadius = Math.max(260, commCount * 85);
+      commIds.forEach((cid, i) => {
+        const angle = 2 * Math.PI * i / commCount;
+        commCenters.set(cid, {
+          cx: Math.cos(angle) * ringRadius,
+          cy: Math.sin(angle) * ringRadius
+        });
       });
-    });
+    } else {
+      const spiralSpacing = 260;
+      commIds.forEach((cid, i) => {
+        const angle = i * goldenAngle;
+        const r = i === 0 ? 0 : spiralSpacing * Math.sqrt(i + 0.5);
+        commCenters.set(cid, {
+          cx: Math.cos(angle) * r,
+          cy: Math.sin(angle) * r
+        });
+      });
+    }
+    if (commCount > 2 && commCount <= 400) {
+      const cg = new Graph({ multi: false, allowSelfLoops: false, type: "undirected" });
+      const nodeToComm = /* @__PURE__ */ new Map();
+      for (const n of this.nodes) {
+        nodeToComm.set(n.id, n.community);
+      }
+      for (const cid of commIds) {
+        const center = commCenters.get(cid);
+        const count = this.nodesByCommunity.get(cid)?.length ?? 1;
+        cg.addNode(cid, {
+          x: center.cx,
+          y: center.cy,
+          size: 4 + Math.sqrt(count) * 1.5
+        });
+      }
+      for (const e of this.edges) {
+        const sc = nodeToComm.get(e.source);
+        const tc = nodeToComm.get(e.target);
+        if (!sc || !tc || sc === tc)
+          continue;
+        if (cg.hasEdge(sc, tc)) {
+          const prev = cg.getEdgeAttribute(sc, tc, "weight") ?? 1;
+          cg.setEdgeAttribute(sc, tc, "weight", prev + e.weight);
+        } else {
+          cg.addEdge(sc, tc, { weight: e.weight });
+        }
+      }
+      const cPos = (0, import_graphology_layout_forceatlas2.default)(cg, {
+        iterations: 50,
+        settings: {
+          gravity: 0.6,
+          scalingRatio: 45,
+          strongGravityMode: false,
+          barnesHutOptimize: commCount > 80,
+          slowDown: 2
+        }
+      });
+      for (const cid of commIds) {
+        const p = cPos[cid];
+        if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+          commCenters.set(cid, { cx: p.x, cy: p.y });
+        }
+      }
+    }
     for (const cid of commIds) {
       const center = commCenters.get(cid);
       const members = [...this.nodesByCommunity.get(cid) ?? []].sort((a, b) => b.degree - a.degree);
-      const spread = Math.max(80, Math.sqrt(members.length) * 28);
+      const spread = Math.max(70, Math.sqrt(members.length) * 26);
       members.forEach((n, idx) => {
-        const theta = idx * 2.399963229728653;
+        const theta = idx * goldenAngle;
         const r = idx === 0 ? 0 : spread * Math.sqrt((idx + 1) / members.length);
-        n.x = center.cx + Math.cos(theta) * r;
-        n.y = center.cy + Math.sin(theta) * r;
+        n.x = Math.round((center.cx + Math.cos(theta) * r) * 100) / 100;
+        n.y = Math.round((center.cy + Math.sin(theta) * r) * 100) / 100;
       });
     }
     if (this.nodes.length <= 2500) {

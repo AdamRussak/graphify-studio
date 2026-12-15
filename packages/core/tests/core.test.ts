@@ -366,4 +366,32 @@ describe('GraphIndex — 5,000-node stress & pagination', () => {
       else process.env.GRAPHIFY_BIN = prev;
     }
   });
+
+  it('emits hex colors for all communities and 2D-distributed coordinates above 2500 nodes', () => {
+    const raw = buildSyntheticGraph(2800, 40);
+    const idx = GraphIndex.fromRawText(JSON.stringify(raw), null, {
+      workspaceId: 'hex-2800',
+      workspaceName: 'hex-2800',
+      graphPath: null
+    });
+
+    const summary = idx.getSummary();
+    expect(summary.communities).toHaveLength(40);
+    expect(summary.communities.every((c) => /^#[0-9a-f]{6}$/i.test(c.color))).toBe(true);
+
+    const macro = idx.getMacroPage({ limit: 1500 });
+    const commGroups = new Map<string, Array<{ x: number; y: number }>>();
+    for (const n of macro.nodes) {
+      const list = commGroups.get(n.c) ?? [];
+      list.push({ x: n.x, y: n.y });
+      commGroups.set(n.c, list);
+    }
+    expect(commGroups.size).toBeGreaterThan(10);
+    // Each community should have internal 2D spread (not collapsed to a single point)
+    const firstGroup = Array.from(commGroups.values())[0];
+    const xs = new Set(firstGroup.map((p) => Math.round(p.x)));
+    const ys = new Set(firstGroup.map((p) => Math.round(p.y)));
+    expect(xs.size).toBeGreaterThan(3);
+    expect(ys.size).toBeGreaterThan(3);
+  });
 });

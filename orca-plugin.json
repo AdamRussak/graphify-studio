@@ -1,7 +1,7 @@
 {
   "id": "graphify-studio",
   "name": "Graphify Studio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Interactive multi-lens visualizer for Graphify code knowledge graphs (WebGL community map, call-flow/blast-radius DAG, and risk radar).",
   "license": "MIT",
   "repository": "https://github.com/AdamRussak/graphify-studio",
