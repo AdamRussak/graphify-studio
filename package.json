@@ -1,0 +1,29 @@
+{
+  "name": "graphify-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dual-target interactive visualizer for Graphify code knowledge graphs (Orca plugin + VS Code extension).",
+  "workspaces": [
+    "packages/*",
+    "hosts/*"
+  ],
+  "scripts": {
+    "build:protocol": "npm --workspace=@graphify-studio/protocol run build",
+    "build:core": "npm --workspace=@graphify-studio/core run build",
+    "build:ui": "npm --workspace=@graphify-studio/ui run build",
+    "build:orca": "npm --workspace=@graphify-studio/orca run build",
+    "build:vscode": "npm --workspace=./hosts/vscode run build",
+    "build": "npm run build:protocol && npm run build:core && npm run build:ui && npm run build:orca && npm run build:vscode",
+    "typecheck": "npm --workspace=@graphify-studio/protocol run typecheck && npm --workspace=@graphify-studio/core run typecheck && npm --workspace=@graphify-studio/ui run typecheck && npm --workspace=@graphify-studio/orca run typecheck && npm --workspace=./hosts/vscode run typecheck",
+    "test": "npm --workspace=@graphify-studio/core run test && npm --workspace=@graphify-studio/ui run test && npm --workspace=./hosts/vscode run test && orca plugin test hosts/orca --json",
+    "package:vscode": "npm run build:protocol && npm run build:core && npm run build:ui && npm --workspace=./hosts/vscode run package",
+    "install:vscode": "npm run package:vscode && code --install-extension hosts/vscode/graphify-studio-$(node -p \"require('./hosts/vscode/package.json').version\").vsix --force",
+    "update:orca": "npm run build:protocol && npm run build:core && npm run build:ui && npm run build:orca && orca plugin update local.graphify-studio"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

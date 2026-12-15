@@ -1,0 +1,15 @@
+{
+  "name": "@graphify-studio/orca",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "orca plugin test . --json"
+  },
+  "dependencies": {
+    "@graphify-studio/core": "*",
+    "@graphify-studio/protocol": "*"
+  }
+}

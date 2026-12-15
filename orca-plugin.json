@@ -1,0 +1,79 @@
+{
+  "id": "graphify-studio",
+  "name": "Graphify Studio",
+  "version": "0.1.0",
+  "description": "Interactive multi-lens visualizer for Graphify code knowledge graphs (WebGL community map, call-flow/blast-radius DAG, and risk radar).",
+  "license": "MIT",
+  "repository": "https://github.com/AdamRussak/graphify-studio",
+  "manifestVersion": 2,
+  "pluginApi": 1,
+  "execution": "trusted-worker",
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "main": "hosts/orca/dist/worker.mjs",
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "agent:read" },
+    { "kind": "terminal:send" },
+    { "kind": "agent:launch" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "graphify-sidebar",
+        "title": "Graphify Studio",
+        "icon": "layers",
+        "entry": "hosts/orca/dist/ui/panel.html"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "graphify-canvas",
+        "title": "Graphify Studio",
+        "filenames": ["graph.json"],
+        "entry": "hosts/orca/dist/ui/editor.html",
+        "priority": "option",
+        "frame": "isolated"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "graphify-status",
+        "text": "Graphify",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "Open Graphify Studio",
+        "command": "graphify.open"
+      }
+    ],
+    "commands": [
+      { "id": "graphify.open", "title": "Graphify Studio: Open Panel" },
+      { "id": "graphify.refresh", "title": "Graphify Studio: Refresh Graph" },
+      { "id": "graphify.focus", "title": "Graphify Studio: Focus Symbol" }
+    ],
+    "mcpServers": [
+      { "name": "graphify-studio", "command": "node", "args": ["hosts/orca/dist/mcp.mjs"] }
+    ],
+    "events": [{ "on": "workspace.changed" }],
+    "settings": [
+      {
+        "key": "graphPath",
+        "title": "Graph JSON Path",
+        "description": "Relative path to graph.json inside each workspace.",
+        "type": "string",
+        "default": "graphify-out/graph.json"
+      },
+      {
+        "key": "defaultLens",
+        "title": "Default Lens",
+        "type": "string",
+        "enum": ["map", "flow", "radar"],
+        "default": "map"
+      }
+    ]
+  }
+}

@@ -1,0 +1,8 @@
+src/**
+tests/**
+build.mjs
+tsconfig.json
+vitest.config.ts
+*.map
+*.vsix
+.gitignore

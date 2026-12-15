@@ -1,0 +1,792 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { OrcaWorkerApi } from 'orca/worker';
+import type {
+  AgentLaunchRequest,
+  AgentLaunchResult,
+  ChatSendRequest,
+  ChatSendResult,
+  ChatTarget,
+  ContextPacketRequest,
+  EditorOpenRequest,
+  EditorOpenResult,
+  GraphNavigatePayload,
+  GraphSummary,
+  GraphSyncMode,
+  GraphSyncResult,
+  GraphifyRpcMap,
+  SearchRequest,
+  SubgraphRequest,
+  WorkspaceInfo
+} from '@graphify-studio/protocol';
+import {
+  GraphIndex,
+  NAV_BRIDGE_FILE,
+  buildContextPacket,
+  readNavSignal,
+  resolveGraphFilePath,
+  resolveSafeWorkspaceFile,
+  runGraphifySync,
+  sanitizeNavPayload
+} from '@graphify-studio/core';
+
+declare module 'orca' {
+  interface PluginRequests {
+    'workspaces.list': GraphifyRpcMap['workspaces.list'];
+    'graph.summary': GraphifyRpcMap['graph.summary'];
+    'graph.macroPage': GraphifyRpcMap['graph.macroPage'];
+    'graph.subgraph': GraphifyRpcMap['graph.subgraph'];
+    'graph.nodeDetail': GraphifyRpcMap['graph.nodeDetail'];
+    'graph.search': GraphifyRpcMap['graph.search'];
+    'graph.reload': GraphifyRpcMap['graph.reload'];
+    'graph.sync': GraphifyRpcMap['graph.sync'];
+    'context.build': GraphifyRpcMap['context.build'];
+    'chat.targets': GraphifyRpcMap['chat.targets'];
+    'chat.send': GraphifyRpcMap['chat.send'];
+    'agent.launch': GraphifyRpcMap['agent.launch'];
+    'graph.navigate': GraphifyRpcMap['graph.navigate'];
+    'editor.open': GraphifyRpcMap['editor.open'];
+  }
+  interface PluginPanelEvents {
+    'graph.updated': {
+      type: 'graph.updated';
+      workspaceId: string;
+    };
+    'graph.navigate': { type: 'graph.navigate'; payload: GraphNavigatePayload };
+  }
+}
+
+const DEFAULT_GRAPH_PATH = 'graphify-out/graph.json';
+const WATCH_DEBOUNCE_MS = 300;
+const LAUNCHABLE_AGENTS = new Set([
+  'claude',
+  'cursor',
+  'antigravity',
+  'codex',
+  'copilot',
+  'opencode',
+  'pi'
+]);
+
+interface WorkspaceContextShape {
+  workspaceId?: string;
+  branch: string;
+  displayName: string;
+}
+
+interface ListedWorkspace {
+  id: string;
+  name: string;
+  displayLabel: string;
+  project?: string | null;
+  projectId?: string | null;
+  projectPath?: string | null;
+  path: string;
+  branch: string | null;
+}
+
+interface CacheEntry {
+  index: GraphIndex;
+  source: 'disk' | 'document';
+  workspacePath: string | null;
+  graphDir: string | null;
+  relativeGraphPath: string;
+}
+
+const cache = new Map<string, CacheEntry>();
+const watchers: fs.FSWatcher[] = [];
+const watchedDirs = new Set<string>();
+const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+let generation = 0;
+let activeOrca: OrcaWorkerApi | null = null;
+let lastFocusedWorkspaceId: string | null = null;
+let lastNavTs = 0;
+
+function toJsonSafe<T>(value: T): T {
+  if (value === null || value === undefined) return value;
+  if (typeof value === 'number') {
+    return (Number.isFinite(value) ? value : null) as T;
+  }
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => toJsonSafe(item)) as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v !== undefined) {
+      out[k] = toJsonSafe(v);
+    }
+  }
+  return out as T;
+}
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  cleanup();
+  activeOrca = orca;
+  const token = generation;
+
+  orca.panels.handle('workspaces.list', async () => toJsonSafe(await listWorkspaceInfos(orca)));
+  orca.panels.handle('graph.summary', async (input) => toJsonSafe(await summarize(orca, input ?? {})));
+  orca.panels.handle('graph.macroPage', async (input) => {
+    const index = await resolveIndex(orca, input?.workspaceId);
+    return toJsonSafe(index.getMacroPage(input ?? {}));
+  });
+  orca.panels.handle('graph.subgraph', async (input) => {
+    const request = (input ?? { mode: 'ego' }) as SubgraphRequest;
+    const index = await resolveIndex(orca, request.workspaceId);
+    return toJsonSafe(index.getSubgraph(request));
+  });
+  orca.panels.handle('graph.nodeDetail', async (input) => {
+    const id = input && typeof input.id === 'string' ? input.id : '';
+    const index = await resolveIndex(orca, input?.workspaceId);
+    return toJsonSafe(index.getNodeDetail(id));
+  });
+  orca.panels.handle('graph.search', async (input) => {
+    const request = (input ?? { query: '' }) as SearchRequest;
+    const index = await resolveIndex(orca, request.workspaceId);
+    return toJsonSafe(index.search(request));
+  });
+  orca.panels.handle('graph.reload', async (input) => toJsonSafe(await reloadWorkspace(orca, input?.workspaceId)));
+  orca.panels.handle('graph.sync', async (input) => toJsonSafe(await syncGraph(orca, input ?? {})));
+  orca.panels.handle('editor.open', async (input) => toJsonSafe(await openEditor(orca, input)));
+  orca.panels.handle('context.build', async (input) => {
+    const request = (input ?? { kind: 'node' }) as ContextPacketRequest;
+    const index = await resolveIndex(orca, request.workspaceId);
+    return toJsonSafe(buildContextPacket(index, request));
+  });
+  orca.panels.handle('chat.targets', async (input) => toJsonSafe(await listChatTargets(orca, input?.workspaceId)));
+  orca.panels.handle('chat.send', async (input) => toJsonSafe(await sendChat(orca, input)));
+  orca.panels.handle('agent.launch', async (input) => toJsonSafe(await launchAgent(orca, input)));
+  orca.panels.handle('graph.navigate', async (input) => toJsonSafe(postNavigate(orca, input)));
+
+  orca.commands.register('graphify.open', async () => {
+    orca.log('graphify.open');
+    const summary = await reloadFocused(orca);
+    return { opened: true, workspaceId: summary?.workspaceId ?? null };
+  });
+
+  orca.commands.register('graphify.refresh', async () => {
+    orca.log('graphify.refresh');
+    return reloadFocused(orca);
+  });
+
+  orca.commands.register('graphify.focus', async (args) => {
+    const record = args && typeof args === 'object' ? (args as Record<string, unknown>) : {};
+    const lens = record.lens === 'map' || record.lens === 'dag' ? record.lens : undefined;
+    const node = typeof record.node === 'string' && record.node.length > 0 ? record.node : undefined;
+    return postNavigate(orca, {
+      workspaceId: lastFocusedWorkspaceId ?? undefined,
+      lens,
+      nodeId: node
+    });
+  });
+
+  orca.events.on('workspace.changed', async (payload) => {
+    if (generation !== token) return;
+    await syncFocusedWorkspace(orca, token, payload?.context ?? null);
+  });
+
+  startNavWatch(orca);
+  await syncFocusedWorkspace(orca, token, undefined, true);
+}
+
+export function deactivate(): void {
+  cleanup();
+}
+
+function cleanup(): void {
+  generation += 1;
+  activeOrca = null;
+  lastFocusedWorkspaceId = null;
+  for (const timer of debounceTimers.values()) clearTimeout(timer);
+  debounceTimers.clear();
+  for (const watcher of watchers) {
+    try {
+      watcher.close();
+    } catch {
+      // Already closed.
+    }
+  }
+  watchers.length = 0;
+  watchedDirs.clear();
+  cache.clear();
+}
+
+async function readGraphPath(orca: OrcaWorkerApi): Promise<string> {
+  try {
+    const value = await orca.settings.get('graphPath');
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  } catch {
+    // Fall through to the host call.
+  }
+  try {
+    const result = await orca.host.call('settings.get', {});
+    const value = result.settings.graphPath;
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim();
+  } catch {
+    // Use the manifest default.
+  }
+  return DEFAULT_GRAPH_PATH;
+}
+
+function formatWorkspaceLabel(projectName: string | null, workspaceName: string): string {
+  if (projectName && workspaceName && projectName !== workspaceName) {
+    return `${projectName} (${workspaceName})`;
+  }
+  return projectName || workspaceName;
+}
+
+function isFocusedWorkspace(
+  workspace: ListedWorkspace,
+  context: WorkspaceContextShape | null
+): boolean {
+  if (!context) return false;
+  if (context.workspaceId) return workspace.id === context.workspaceId;
+  return (
+    workspace.name === context.displayName &&
+    (workspace.branch ?? '') === context.branch
+  );
+}
+
+async function listedWorkspaces(
+  orca: OrcaWorkerApi,
+  contextOverride?: WorkspaceContextShape | null
+): Promise<{ workspaces: ListedWorkspace[]; focused: ListedWorkspace | null }> {
+  const [listed, projectListed, context] = await Promise.all([
+    orca.host.call('workspace.list', {}),
+    orca.host.call('project.list', {}).catch(() => ({ projects: [], truncated: false })),
+    contextOverride !== undefined
+      ? Promise.resolve(contextOverride)
+      : orca.host.call('workspace.readContext', {})
+  ]);
+  const projectById = new Map<string, { name: string; path: string }>();
+  for (const project of projectListed.projects ?? []) {
+    if (project.id) {
+      projectById.set(project.id, { name: project.name, path: project.path });
+    }
+  }
+
+  const rows = listed.workspaces ?? [];
+  const mapped: ListedWorkspace[] = rows
+    .filter((workspace) => typeof workspace.path === 'string' && workspace.path.length > 0)
+    .map((workspace) => {
+      const projectMeta = workspace.projectId ? projectById.get(workspace.projectId) : undefined;
+      const projectName = workspace.project || projectMeta?.name || null;
+      const name = workspace.name || workspace.id;
+      return {
+        id: workspace.id,
+        name,
+        displayLabel: formatWorkspaceLabel(projectName, name),
+        project: projectName,
+        projectId: workspace.projectId ?? null,
+        projectPath: projectMeta?.path ?? null,
+        path: workspace.path,
+        branch: workspace.branch ?? null
+      };
+    });
+
+  const focused = mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ?? mapped[0] ?? null;
+  if (focused) {
+    mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
+  }
+  return { workspaces: mapped, focused };
+}
+
+async function focusedWorkspace(
+  orca: OrcaWorkerApi,
+  contextOverride?: WorkspaceContextShape | null
+): Promise<ListedWorkspace | null> {
+  const { focused } = await listedWorkspaces(orca, contextOverride);
+  return focused;
+}
+
+function resolveDiskGraphDir(workspace: ListedWorkspace, relativeGraphPath: string): string {
+  const workspaceGraphFile = resolveGraphFilePath(workspace.path, relativeGraphPath);
+  if (fs.existsSync(workspaceGraphFile)) {
+    return workspace.path;
+  }
+  if (workspace.projectPath && workspace.projectPath !== workspace.path) {
+    const projectGraphFile = resolveGraphFilePath(workspace.projectPath, relativeGraphPath);
+    if (fs.existsSync(projectGraphFile)) {
+      return workspace.projectPath;
+    }
+  }
+  return workspace.path;
+}
+
+function loadDiskIndex(workspace: ListedWorkspace, relativeGraphPath: string): CacheEntry {
+  const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
+  const index = GraphIndex.fromDirectory(
+    graphDir,
+    workspace.id,
+    workspace.displayLabel,
+    relativeGraphPath
+  );
+  return {
+    index,
+    source: 'disk',
+    workspacePath: workspace.path,
+    graphDir,
+    relativeGraphPath
+  };
+}
+
+function remember(workspaceId: string, entry: CacheEntry): GraphIndex {
+  cache.set(workspaceId, entry);
+  return entry.index;
+}
+
+async function ensureDiskIndex(orca: OrcaWorkerApi, workspace: ListedWorkspace): Promise<GraphIndex> {
+  const relativeGraphPath = await readGraphPath(orca);
+  const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
+  const existing = cache.get(workspace.id);
+  if (
+    existing &&
+    existing.source === 'disk' &&
+    existing.workspacePath === workspace.path &&
+    existing.graphDir === graphDir &&
+    existing.relativeGraphPath === relativeGraphPath
+  ) {
+    return existing.index;
+  }
+  const entry = loadDiskIndex(workspace, relativeGraphPath);
+  watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath);
+  return remember(workspace.id, entry);
+}
+
+async function resolveIndex(orca: OrcaWorkerApi, workspaceId?: string): Promise<GraphIndex> {
+  if (workspaceId) {
+    const cached = cache.get(workspaceId);
+    if (cached?.source === 'document') return cached.index;
+    const { workspaces } = await listedWorkspaces(orca);
+    const match = workspaces.find((workspace) => workspace.id === workspaceId);
+    if (match) return ensureDiskIndex(orca, match);
+    if (cached) return cached.index;
+  } else {
+    const documentEntry = [...cache.values()].find((entry) => entry.source === 'document');
+    const { workspaces } = await listedWorkspaces(orca);
+    if (workspaces.length === 0 && documentEntry) return documentEntry.index;
+  }
+
+  const focused = await focusedWorkspace(orca);
+  if (!focused) {
+    return new GraphIndex(null, null, {
+      workspaceId: workspaceId || 'none',
+      workspaceName: 'No workspace',
+      graphPath: null,
+      error: 'No workspace is open'
+    });
+  }
+  return ensureDiskIndex(orca, focused);
+}
+
+async function summarize(
+  orca: OrcaWorkerApi,
+  input: GraphifyRpcMap['graph.summary']['input']
+): Promise<GraphSummary> {
+  const filter =
+    input.language || input.folder
+      ? { language: input.language, folder: input.folder }
+      : undefined;
+  if (typeof input.rawGraphText === 'string') {
+    const { workspaces } = await listedWorkspaces(orca).catch(() => ({
+      workspaces: [] as ListedWorkspace[],
+      focused: null
+    }));
+    const match = input.workspaceId
+      ? workspaces.find((workspace) => workspace.id === input.workspaceId)
+      : undefined;
+    const workspaceId = input.workspaceId || match?.id || 'document';
+    const index = GraphIndex.fromRawText(input.rawGraphText, input.rawAnalysisText ?? null, {
+      workspaceId,
+      workspaceName: match?.displayLabel || 'Graph document',
+      graphPath: null,
+      headCommit: null
+    });
+    remember(workspaceId, {
+      index,
+      source: 'document',
+      workspacePath: match?.path ?? null,
+      graphDir: null,
+      relativeGraphPath: await readGraphPath(orca)
+    });
+    return index.getSummary(filter);
+  }
+  const index = await resolveIndex(orca, input.workspaceId);
+  return index.getSummary(filter);
+}
+
+async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]> {
+  const relativeGraphPath = await readGraphPath(orca);
+  const { workspaces } = await listedWorkspaces(orca);
+  return workspaces.map((workspace) => {
+    const wsGraphFile = resolveGraphFilePath(workspace.path, relativeGraphPath);
+    const projectGraphFile =
+      workspace.projectPath && workspace.projectPath !== workspace.path
+        ? resolveGraphFilePath(workspace.projectPath, relativeGraphPath)
+        : null;
+    const hasGraph =
+      fs.existsSync(wsGraphFile) || Boolean(projectGraphFile && fs.existsSync(projectGraphFile));
+    return {
+      id: workspace.id,
+      name: workspace.displayLabel,
+      path: workspace.path,
+      branch: workspace.branch,
+      hasGraph
+    };
+  });
+}
+
+async function reloadWorkspace(orca: OrcaWorkerApi, workspaceId?: string): Promise<GraphSummary> {
+  const { workspaces, focused } = await listedWorkspaces(orca);
+  const target = workspaceId
+    ? workspaces.find((workspace) => workspace.id === workspaceId)
+    : focused;
+  if (!target) {
+    const cached = workspaceId ? cache.get(workspaceId) : undefined;
+    if (cached) return cached.index.getSummary();
+    return new GraphIndex(null, null, {
+      workspaceId: workspaceId || 'none',
+      workspaceName: 'No workspace',
+      graphPath: null,
+      error: 'No workspace is open'
+    }).getSummary();
+  }
+  cache.delete(target.id);
+  const index = await ensureDiskIndex(orca, target);
+  const summary = index.getSummary();
+  if (!lastFocusedWorkspaceId || target.id === lastFocusedWorkspaceId) {
+    publish(orca, summary);
+    await updateStatusBar(orca, summary);
+  }
+  return summary;
+}
+
+async function reloadFocused(orca: OrcaWorkerApi): Promise<GraphSummary | null> {
+  const focused = await focusedWorkspace(orca);
+  if (!focused) {
+    lastFocusedWorkspaceId = null;
+    await updateStatusBar(orca, null);
+    return null;
+  }
+  lastFocusedWorkspaceId = focused.id;
+  return reloadWorkspace(orca, focused.id);
+}
+
+async function syncGraph(
+  orca: OrcaWorkerApi,
+  input: GraphifyRpcMap['graph.sync']['input']
+): Promise<GraphSyncResult> {
+  const mode: GraphSyncMode = input.mode === 'extract' ? 'extract' : 'update';
+  const { workspaces, focused } = await listedWorkspaces(orca);
+  const target = input.workspaceId
+    ? workspaces.find((workspace) => workspace.id === input.workspaceId)
+    : focused;
+  if (!target) {
+    return {
+      ok: false,
+      mode,
+      durationMs: 0,
+      command: mode === 'extract' ? 'graphify extract . --code-only' : 'graphify update .',
+      error: 'No workspace is open to scan.'
+    };
+  }
+
+  const relativeGraphPath = await readGraphPath(orca);
+  const graphDir = resolveDiskGraphDir(target, relativeGraphPath);
+  orca.log(`Running graphify ${mode} in ${graphDir}`);
+  const result = await runGraphifySync(graphDir, mode, relativeGraphPath);
+  if (!result.ok) {
+    return result;
+  }
+
+  cache.delete(target.id);
+  const index = await ensureDiskIndex(orca, target);
+  const summary = index.getSummary();
+  if (!lastFocusedWorkspaceId || target.id === lastFocusedWorkspaceId) {
+    publish(orca, summary);
+    await updateStatusBar(orca, summary);
+  }
+  return { ...result, summary };
+}
+
+async function openEditor(orca: OrcaWorkerApi, input: EditorOpenRequest | undefined): Promise<EditorOpenResult> {
+  const sourceFile = input?.sourceFile ?? '';
+  const { workspaces, focused } = await listedWorkspaces(orca);
+  const workspace = input?.workspaceId
+    ? workspaces.find((item) => item.id === input.workspaceId) ?? null
+    : focused;
+  if (!workspace) {
+    return { opened: false, note: 'No workspace is open' };
+  }
+  const safe = resolveSafeWorkspaceFile(workspace.path, sourceFile);
+  if (!safe) {
+    return { opened: false, note: 'Blocked path outside workspace' };
+  }
+  await orca.host.call('editor.open', { workspaceId: workspace.id, path: sourceFile });
+  const line = input?.line;
+  return {
+    opened: true,
+    copiedLocation: line ? `${sourceFile}:L${line}` : undefined,
+    note: line ? `Opened ${sourceFile} (jump to L${line})` : undefined
+  };
+}
+
+function watchGraphFile(
+  orca: OrcaWorkerApi,
+  workspaceId: string,
+  graphDir: string,
+  relativeGraphPath: string
+): void {
+  const target = resolveGraphFilePath(graphDir, relativeGraphPath);
+  const dir = path.dirname(target);
+  const fileName = path.basename(target);
+  if (watchedDirs.has(dir)) return;
+  if (!fs.existsSync(dir)) return;
+  try {
+    const watcher = fs.watch(dir, (_event, filename) => {
+      if (filename && filename !== fileName && filename !== '.graphify_analysis.json') return;
+      scheduleReload(orca, workspaceId);
+    });
+    watchers.push(watcher);
+    watchedDirs.add(dir);
+  } catch (error) {
+    orca.log(
+      `Graph watch failed for ${dir}: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+function scheduleReload(orca: OrcaWorkerApi, workspaceId: string): void {
+  const token = generation;
+  const pending = debounceTimers.get(workspaceId);
+  if (pending) clearTimeout(pending);
+  debounceTimers.set(
+    workspaceId,
+    setTimeout(() => {
+      debounceTimers.delete(workspaceId);
+      if (token !== generation || activeOrca !== orca) return;
+      void reloadWorkspace(orca, workspaceId).catch((error: unknown) => {
+        orca.log(`Graph reload failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    }, WATCH_DEBOUNCE_MS)
+  );
+}
+
+async function syncFocusedWorkspace(
+  orca: OrcaWorkerApi,
+  token: number,
+  contextOverride?: WorkspaceContextShape | null,
+  forcePublish = false
+): Promise<void> {
+  try {
+    const focused = await focusedWorkspace(orca, contextOverride);
+    if (token !== generation) return;
+    if (!focused) {
+      if (forcePublish || lastFocusedWorkspaceId !== null) {
+        lastFocusedWorkspaceId = null;
+        await updateStatusBar(orca, null);
+      }
+      return;
+    }
+    if (!forcePublish && lastFocusedWorkspaceId === focused.id) {
+      return;
+    }
+    lastFocusedWorkspaceId = focused.id;
+    const index = await ensureDiskIndex(orca, focused);
+    if (token !== generation) return;
+    const summary = index.getSummary();
+    publish(orca, summary);
+    await updateStatusBar(orca, summary);
+  } catch (error) {
+    orca.log(`Workspace sync failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (token === generation) await updateStatusBar(orca, null);
+  }
+}
+
+function publish(orca: OrcaWorkerApi, summary: GraphSummary): void {
+  orca.panels.post('graph.updated', {
+    type: 'graph.updated',
+    workspaceId: summary.workspaceId
+  });
+}
+
+async function resolveWorkspaceId(orca: OrcaWorkerApi, workspaceId?: string): Promise<string | undefined> {
+  if (workspaceId) return workspaceId;
+  const focused = await focusedWorkspace(orca);
+  return focused?.id;
+}
+
+async function listChatTargets(orca: OrcaWorkerApi, workspaceId?: string): Promise<ChatTarget[]> {
+  const resolvedId = await resolveWorkspaceId(orca, workspaceId);
+  let agents: Array<{
+    terminalId: string | null;
+    title: string | null;
+    agent: string | null;
+    state: 'working' | 'blocked' | 'waiting' | 'done';
+  }> = [];
+  try {
+    const listed = await orca.host.call('agents.list', resolvedId ? { workspaceId: resolvedId } : {});
+    agents = listed.agents ?? [];
+  } catch {
+    agents = [];
+  }
+
+  let terminals: Array<{ id: string; title?: string }> = [];
+  if (resolvedId) {
+    try {
+      const listed = await orca.host.call('terminal.list', { workspaceId: resolvedId });
+      terminals = listed.terminals ?? [];
+    } catch {
+      terminals = [];
+    }
+  }
+
+  const ordered = agents
+    .map((agent, index) => ({ agent, index }))
+    .sort((a, b) => Number(a.agent.state === 'done') - Number(b.agent.state === 'done') || a.index - b.index);
+
+  const targets: ChatTarget[] = [];
+  const seen = new Set<string>();
+  for (const { agent } of ordered) {
+    if (!agent.terminalId || seen.has(agent.terminalId)) continue;
+    seen.add(agent.terminalId);
+    const name = agent.agent || 'agent';
+    targets.push({
+      id: agent.terminalId,
+      label: `${name} (${agent.title || agent.state})`,
+      kind: 'agent',
+      agent: agent.agent,
+      state: agent.state
+    });
+  }
+  for (const terminal of terminals) {
+    if (!terminal.id || seen.has(terminal.id)) continue;
+    seen.add(terminal.id);
+    targets.push({
+      id: terminal.id,
+      label: terminal.title || terminal.id,
+      kind: 'terminal'
+    });
+  }
+  return targets;
+}
+
+async function sendChat(orca: OrcaWorkerApi, input: ChatSendRequest | undefined): Promise<ChatSendResult> {
+  const request = input ?? { text: '' };
+  const targets = await listChatTargets(orca, request.workspaceId);
+  const target = request.targetId ? targets.find((item) => item.id === request.targetId) : targets[0];
+  if (!target) {
+    return {
+      ok: false,
+      delivery: 'terminal',
+      error: request.targetId ? `Unknown target: ${request.targetId}` : 'No chat target available'
+    };
+  }
+  try {
+    const res = await orca.host.call('terminal.sendText', {
+      terminalId: target.id,
+      text: request.text,
+      enter: Boolean(request.enter)
+    });
+    return { ok: Boolean(res?.accepted), delivery: 'terminal', targetLabel: target.label };
+  } catch (error) {
+    return {
+      ok: false,
+      delivery: 'terminal',
+      targetLabel: target.label,
+      error: error instanceof Error ? error.message : String(error)
+    };
+  }
+}
+
+async function launchAgent(
+  orca: OrcaWorkerApi,
+  input: AgentLaunchRequest | undefined
+): Promise<AgentLaunchResult> {
+  const agent = input?.agent ?? '';
+  if (!LAUNCHABLE_AGENTS.has(agent)) {
+    return { ok: false, error: `Unknown agent: ${agent || 'missing'}` };
+  }
+  const workspaceId = await resolveWorkspaceId(orca, input?.workspaceId);
+  if (!workspaceId) {
+    return { ok: false, error: 'No workspace is open' };
+  }
+  try {
+    const res = await orca.host.call('agent.launch', {
+      workspaceId,
+      agent,
+      prompt: input?.prompt ?? ''
+    });
+    return { ok: true, terminalId: res.terminalId };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function postNavigate(orca: OrcaWorkerApi, input: unknown): { ok: boolean } {
+  const payload = sanitizeNavPayload(input);
+  if (!payload) return { ok: false };
+  orca.panels.post('graph.navigate', { type: 'graph.navigate', payload });
+  return { ok: true };
+}
+
+function startNavWatch(orca: OrcaWorkerApi): void {
+  const dir = path.dirname(NAV_BRIDGE_FILE);
+  const base = path.basename(NAV_BRIDGE_FILE);
+  try {
+    const current = readNavSignal();
+    if (current && current.ts > lastNavTs) lastNavTs = current.ts;
+    const watcher = fs.watch(dir, (_event, filename) => {
+      if (filename && filename !== base && !String(filename).endsWith(base)) return;
+      forwardNavSignal(orca);
+    });
+    watcher.on('error', () => {
+      try {
+        watcher.close();
+      } catch {
+        // Already closed.
+      }
+    });
+    watchers.push(watcher);
+  } catch (error) {
+    orca.log(`Nav bridge watch failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+function forwardNavSignal(orca: OrcaWorkerApi): void {
+  if (activeOrca !== orca) return;
+  try {
+    const signal = readNavSignal();
+    if (!signal || signal.ts <= lastNavTs) return;
+    lastNavTs = signal.ts;
+    const payload = sanitizeNavPayload(signal.payload);
+    if (!payload) return;
+    orca.panels.post('graph.navigate', { type: 'graph.navigate', payload });
+  } catch (error) {
+    orca.log(`Nav bridge read failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+async function updateStatusBar(orca: OrcaWorkerApi, summary: GraphSummary | null): Promise<void> {
+  let text = 'Graphify';
+  let tone: 'neutral' | 'success' | 'warning' = 'neutral';
+  let tooltip = 'Open Graphify Studio';
+  if (!summary || !summary.loaded) {
+    tone = 'neutral';
+    tooltip = summary?.error || 'No graph loaded';
+  } else if (summary.freshness.isStale) {
+    tone = 'warning';
+    text = 'Graphify stale';
+    tooltip = 'Graph is behind HEAD';
+  } else {
+    tone = 'success';
+    tooltip = 'Graph is up to date';
+  }
+  await orca.host.call('statusBar.update', {
+    id: 'graphify-status',
+    text,
+    tone,
+    tooltip
+  });
+}

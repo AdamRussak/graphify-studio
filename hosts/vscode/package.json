@@ -1,0 +1,103 @@
+{
+  "name": "graphify-studio",
+  "displayName": "Graphify Studio",
+  "description": "Interactive multi-lens visualizer for Graphify code knowledge graphs (WebGL community map, call-flow/blast-radius DAG, and risk radar).",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:graphify-out/graph.json",
+    "onCommand:graphifyStudio.open",
+    "onCommand:graphifyStudio.refresh",
+    "onCommand:graphifyStudio.showBlastRadius",
+    "onView:graphifyStudio.sidebar"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "graphifyStudio",
+          "title": "Graphify Studio",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "graphifyStudio": [
+        {
+          "type": "webview",
+          "id": "graphifyStudio.sidebar",
+          "name": "Graphify Explorer"
+        }
+      ]
+    },
+    "customEditors": [
+      {
+        "viewType": "graphifyStudio.graphEditor",
+        "displayName": "Graphify Studio",
+        "selector": [
+          {
+            "filenamePattern": "**/graphify-out/graph.json"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "commands": [
+      {
+        "command": "graphifyStudio.open",
+        "title": "Graphify Studio: Open Full Graph"
+      },
+      {
+        "command": "graphifyStudio.refresh",
+        "title": "Graphify Studio: Refresh Graph"
+      },
+      {
+        "command": "graphifyStudio.showBlastRadius",
+        "title": "Graphify Studio: Show Blast Radius for Symbol"
+      }
+    ],
+    "configuration": {
+      "title": "Graphify Studio",
+      "properties": {
+        "graphifyStudio.graphPath": {
+          "type": "string",
+          "default": "graphify-out/graph.json",
+          "description": "Relative path to graph.json inside the workspace."
+        },
+        "graphifyStudio.enableCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show caller counts and blast radius actions above indexed symbols."
+        },
+        "graphifyStudio.syncCursor": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sync the Graphify Studio ego-graph with your active editor cursor."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "package": "node build.mjs && npx @vscode/vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "@graphify-studio/core": "*",
+    "@graphify-studio/protocol": "*"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2"
+  }
+}

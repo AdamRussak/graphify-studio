@@ -1,0 +1,200 @@
+import type {
+  ExportPayload,
+  GraphifyHostEvent,
+  GraphifyRpcMap,
+  GraphifyRpcMethod,
+  GraphNavigatePayload,
+  HostBridge
+} from '@graphify-studio/protocol';
+
+export interface OrcaPluginApi {
+  request<K extends GraphifyRpcMethod>(
+    method: K,
+    input: GraphifyRpcMap[K]['input'],
+    options?: { timeoutMs?: number }
+  ): Promise<GraphifyRpcMap[K]['output']>;
+  on?(event: string, handler: (payload: unknown) => void): (() => void) | void;
+}
+
+export interface OrcaDocumentApi {
+  get(): Promise<string | { content?: string | { kind?: string; text?: string }; text?: string } | null>;
+  onDidChange?(
+    handler: (doc: string | { content?: string | { kind?: string; text?: string }; text?: string }) => void
+  ): (() => void) | void;
+}
+
+export interface OrcaFilesApi {
+  saveAs(options: {
+    suggestedName: string;
+    mimeType?: string;
+    content: string;
+    encoding?: 'utf8' | 'base64';
+  }): Promise<{ saved?: boolean } | boolean | void>;
+}
+
+export interface OrcaGlobal {
+  plugin: OrcaPluginApi;
+  on?(event: string, handler: (payload: unknown) => void): (() => void) | void;
+  files?: OrcaFilesApi;
+  document?: OrcaDocumentApi;
+}
+
+function extractDocumentText(
+  doc: string | { content?: string | { kind?: string; text?: string }; text?: string } | null | undefined
+): string | null {
+  if (typeof doc === 'string') return doc;
+  if (doc && typeof doc === 'object') {
+    if (typeof doc.content === 'string') return doc.content;
+    if (doc.content && typeof doc.content === 'object' && typeof doc.content.text === 'string') {
+      return doc.content.text;
+    }
+    if (typeof doc.text === 'string') return doc.text;
+  }
+  return null;
+}
+
+function normalizeThemeMode(payload: unknown): 'dark' | 'light' | null {
+  if (payload === 'dark' || payload === 'light') return payload;
+  if (payload && typeof payload === 'object') {
+    const record = payload as Record<string, unknown>;
+    if (record.mode === 'dark' || record.mode === 'light') return record.mode;
+    if (record.theme === 'dark' || record.theme === 'light') return record.theme;
+    if (record.colorScheme === 'dark' || record.colorScheme === 'light') return record.colorScheme;
+  }
+  return null;
+}
+
+function stripUndefined<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefined(item)) as T;
+  }
+  const clean: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (val !== undefined) {
+      clean[key] = stripUndefined(val);
+    }
+  }
+  return clean as T;
+}
+
+export function createOrcaBridge(
+  orca: OrcaGlobal,
+  surface: 'panel' | 'editor'
+): HostBridge {
+  let cachedDocPromise: Promise<string | null> | null = null;
+
+  const readDocumentOnce = (): Promise<string | null> => {
+    if (!orca.document) return Promise.resolve(null);
+    if (!cachedDocPromise) {
+      cachedDocPromise = orca.document
+        .get()
+        .then((res) => extractDocumentText(res))
+        .catch(() => null);
+    }
+    return cachedDocPromise;
+  };
+
+  // Trigger Orca custom editor document handshake immediately on startup
+  if (surface === 'editor' && orca.document) {
+    void readDocumentOnce();
+  }
+
+  return {
+    hostKind: 'orca',
+    surface,
+    capabilities: {
+      lineJump: false,
+      cursorSync: false,
+      workspaceSwitch: true,
+      fileSave: Boolean(orca.files?.saveAs),
+      chatSend: true,
+      agentLaunch: true
+    },
+    request<K extends GraphifyRpcMethod>(
+      method: K,
+      input: GraphifyRpcMap[K]['input']
+    ): Promise<GraphifyRpcMap[K]['output']> {
+      const options = method === 'graph.sync' ? { timeoutMs: 120_000 } : undefined;
+      return orca.plugin.request(method, stripUndefined(input), options);
+    },
+    onEvent(handler: (event: GraphifyHostEvent) => void): () => void {
+      const cleanups: Array<() => void> = [];
+
+      const subscribePlugin = (eventName: GraphifyHostEvent['type']) => {
+        if (!orca.plugin.on) return;
+        const unsub = orca.plugin.on(eventName, (payload) => {
+          if (payload && typeof payload === 'object') {
+            if (eventName === 'graph.navigate' && !('type' in payload)) {
+              handler({ type: 'graph.navigate', payload: payload as GraphNavigatePayload });
+              return;
+            }
+            handler(payload as GraphifyHostEvent);
+          }
+        });
+        if (typeof unsub === 'function') cleanups.push(unsub);
+      };
+
+      subscribePlugin('graph.updated');
+      subscribePlugin('cursor.focus');
+      subscribePlugin('graph.navigate');
+      subscribePlugin('theme.changed');
+
+      if (orca.on) {
+        const unsubTheme = orca.on('theme', (payload) => {
+          const mode = normalizeThemeMode(payload);
+          if (mode) {
+            handler({ type: 'theme.changed', mode });
+          }
+        });
+        if (typeof unsubTheme === 'function') cleanups.push(unsubTheme);
+      }
+
+      if (surface === 'editor' && orca.document?.onDidChange) {
+        const unsubDoc = orca.document.onDidChange((doc) => {
+          const rawGraphText = extractDocumentText(doc);
+          if (!rawGraphText) return;
+          cachedDocPromise = Promise.resolve(rawGraphText);
+          void orca.plugin
+            .request('graph.summary', { rawGraphText })
+            .then((summary) => {
+              handler({
+                type: 'graph.updated',
+                workspaceId: summary.workspaceId,
+                summary
+              });
+            })
+            .catch(() => {
+              // Host summary failure will be surfaced on next explicit load
+            });
+        });
+        if (typeof unsubDoc === 'function') cleanups.push(unsubDoc);
+      }
+
+      return () => {
+        for (const fn of cleanups) fn();
+      };
+    },
+    async saveExport(payload: ExportPayload): Promise<{ saved: boolean }> {
+      if (!orca.files?.saveAs) {
+        return { saved: false };
+      }
+      const res = await orca.files.saveAs({
+        suggestedName: payload.filename,
+        mimeType: payload.mimeType,
+        content: payload.content,
+        encoding: payload.encoding
+      });
+      if (typeof res === 'boolean') return { saved: res };
+      if (res && typeof res === 'object' && 'saved' in res) {
+        return { saved: Boolean(res.saved) };
+      }
+      return { saved: true };
+    },
+    getInitialDocument(): Promise<string | null> {
+      return readDocumentOnce();
+    }
+  };
+}
