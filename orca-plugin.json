@@ -1,10 +1,40 @@
 {
   "id": "graphify-studio",
   "name": "Graphify Studio",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Interactive multi-lens visualizer for Graphify code knowledge graphs (WebGL community map, call-flow/blast-radius DAG, and risk radar).",
   "license": "MIT",
   "repository": "https://github.com/AdamRussak/graphify-studio",
+  "author": {
+    "name": "AdamRussak"
+  },
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.jpg",
+    "alt": "Graphify Studio Community Map in WebGL showing 85 code clusters with language, folder, and edge filters"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-1.jpg",
+      "alt": "Community Map in WebGL displaying 85 code clusters and 1,861 symbols with language and folder filters",
+      "caption": "Explore code communities in WebGL"
+    },
+    {
+      "path": "assets/screenshot-2.png",
+      "alt": "Call Flow and Blast Radius DAG showing a 77-node, 183-edge community drill-down with relation filters",
+      "caption": "Trace Call Flow & Blast Radius DAG"
+    },
+    {
+      "path": "assets/screenshot-3.png",
+      "alt": "Architecture and Risk Radar displaying 22,513 nodes, supergraph mode status, freshness at HEAD, and God Nodes",
+      "caption": "Spot God Nodes & architecture risks"
+    },
+    {
+      "path": "assets/screenshot-4.png",
+      "alt": "Agent and Chat Bridge menu with prompt template selector, target agent picker, Copy Context, Draft in Chat, Send Now, and Ask New Agent",
+      "caption": "Send context packets straight to Orca agents"
+    }
+  ],
   "manifestVersion": 2,
   "pluginApi": 1,
   "execution": "trusted-worker",
