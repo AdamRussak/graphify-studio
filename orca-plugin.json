@@ -1,8 +1,8 @@
 {
   "id": "graphify-studio",
   "name": "Graphify Studio",
-  "version": "0.1.2",
-  "description": "Interactive multi-lens visualizer for Graphify code knowledge graphs (WebGL community map, call-flow/blast-radius DAG, and risk radar).",
+  "version": "0.1.3",
+  "description": "Turn your Graphify code graph into AI-ready context: pick a symbol, path or cycle and copy the prompt, draft it into an agent's chat, or start a new agent with it. Also includes a WebGL community map, call-flow/blast-radius DAG and risk radar.",
   "license": "MIT",
   "repository": "https://github.com/AdamRussak/graphify-studio",
   "author": {
@@ -10,29 +10,34 @@
   },
   "icon": "assets/icon.png",
   "cover": {
-    "path": "assets/cover.jpg",
-    "alt": "Graphify Studio Community Map in WebGL showing 85 code clusters with language, folder, and edge filters"
+    "path": "assets/cover.png",
+    "alt": "Pick a symbol and send its callers, callees and file:line references to an Orca agent as a ready-made prompt."
   },
   "screenshots": [
     {
-      "path": "assets/screenshot-1.jpg",
-      "alt": "Community Map in WebGL displaying 85 code clusters and 1,861 symbols with language and folder filters",
+      "path": "assets/01-chat-bridge.png",
+      "alt": "Choose a prompt template, then copy the context, draft it into an agent's chat, send it now, or start a new agent with it.",
+      "caption": "Choose a template and send context"
+    },
+    {
+      "path": "assets/02-packet-in-chat.png",
+      "alt": "The context packet lands in the agent's chat with the prompt and exact file:line references, ready to edit or send.",
+      "caption": "Context packet in the agent chat"
+    },
+    {
+      "path": "assets/03-community-map.png",
+      "alt": "Explore code communities in a WebGL map, filtered by language, folder and edge type.",
       "caption": "Explore code communities in WebGL"
     },
     {
-      "path": "assets/screenshot-2.png",
-      "alt": "Call Flow and Blast Radius DAG showing a 77-node, 183-edge community drill-down with relation filters",
-      "caption": "Trace Call Flow & Blast Radius DAG"
+      "path": "assets/04-call-flow-dag.png",
+      "alt": "Trace callers, callees and blast radius in a call-flow graph you can export as SVG.",
+      "caption": "Trace call flow and blast radius"
     },
     {
-      "path": "assets/screenshot-3.png",
-      "alt": "Architecture and Risk Radar displaying 22,513 nodes, supergraph mode status, freshness at HEAD, and God Nodes",
-      "caption": "Spot God Nodes & architecture risks"
-    },
-    {
-      "path": "assets/screenshot-4.png",
-      "alt": "Agent and Chat Bridge menu with prompt template selector, target agent picker, Copy Context, Draft in Chat, Send Now, and Ask New Agent",
-      "caption": "Send context packets straight to Orca agents"
+      "path": "assets/05-risk-radar.png",
+      "alt": "Spot god nodes, import cycles and surprises, and ask an agent about any of them in one click.",
+      "caption": "Spot god nodes and import cycles"
     }
   ],
   "manifestVersion": 2,

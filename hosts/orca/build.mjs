@@ -21,6 +21,36 @@ const nodeBuiltinPrefix = {
 const root = path.dirname(fileURLToPath(import.meta.url));
 const dist = path.join(root, 'dist');
 
+function readPluginVersion() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const manifest = JSON.parse(fs.readFileSync(path.resolve(root, '../../orca-plugin.json'), 'utf8'));
+  if (typeof pkg.version !== 'string' || pkg.version.length === 0) {
+    throw new Error('hosts/orca/package.json is missing a version');
+  }
+  if (pkg.version !== manifest.version) {
+    throw new Error(
+      `hosts/orca/package.json version ${pkg.version} does not match orca-plugin.json version ${manifest.version}`
+    );
+  }
+  return pkg.version;
+}
+
+const pluginVersion = readPluginVersion();
+
+const pluginVersionModule = {
+  name: 'plugin-version',
+  setup(build) {
+    build.onResolve({ filter: /^plugin-version$/ }, () => ({
+      path: 'plugin-version',
+      namespace: 'plugin-version'
+    }));
+    build.onLoad({ filter: /.*/, namespace: 'plugin-version' }, () => ({
+      contents: `export const PLUGIN_VERSION = ${JSON.stringify(pluginVersion)};\n`,
+      loader: 'js'
+    }));
+  }
+};
+
 const bundle = {
   bundle: true,
   format: 'esm',
@@ -39,6 +69,7 @@ await esbuild.build({
 
 await esbuild.build({
   ...bundle,
+  plugins: [...bundle.plugins, pluginVersionModule],
   entryPoints: [path.join(root, 'src/mcp.ts')],
   outfile: path.join(dist, 'mcp.mjs')
 });
@@ -55,7 +86,8 @@ export function deactivate(): void;
 
 fs.writeFileSync(
   path.join(dist, 'mcp.d.mts'),
-  `export interface McpJsonRpcRequest {
+  `export const SERVER_INFO: { readonly name: string; readonly version: string };
+export interface McpJsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
   method: string;
