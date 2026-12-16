@@ -26,6 +26,7 @@ import {
   readNavSignal,
   resolveGraphFilePath,
   resolveSafeWorkspaceFile,
+  resolveWorkspaceFsPath,
   runGraphifySync,
   sanitizeNavPayload
 } from '@graphify-studio/core';
@@ -57,6 +58,10 @@ declare module 'orca' {
 }
 
 const DEFAULT_GRAPH_PATH = 'graphify-out/graph.json';
+const NO_WORKSPACE_ERROR = 'No workspace is open';
+const NO_WORKSPACE_SCAN_ERROR = 'No workspace is open to scan.';
+const UNLISTED_RUNTIME_ERROR =
+  'The focused workspace is open in a remote runtime (WSL or SSH) that this worker cannot reach.';
 const WATCH_DEBOUNCE_MS = 300;
 const LAUNCHABLE_AGENTS = new Set([
   'claude',
@@ -81,8 +86,16 @@ interface ListedWorkspace {
   project?: string | null;
   projectId?: string | null;
   projectPath?: string | null;
+  projectHostId: string | null;
   path: string;
+  hostId: string | null;
   branch: string | null;
+}
+
+interface WorkspaceListing {
+  workspaces: ListedWorkspace[];
+  focused: ListedWorkspace | null;
+  context: WorkspaceContextShape | null;
 }
 
 interface CacheEntry {
@@ -251,7 +264,7 @@ function isFocusedWorkspace(
 async function listedWorkspaces(
   orca: OrcaWorkerApi,
   contextOverride?: WorkspaceContextShape | null
-): Promise<{ workspaces: ListedWorkspace[]; focused: ListedWorkspace | null }> {
+): Promise<WorkspaceListing> {
   const [listed, projectListed, context] = await Promise.all([
     orca.host.call('workspace.list', {}),
     orca.host.call('project.list', {}).catch(() => ({ projects: [], truncated: false })),
@@ -259,10 +272,10 @@ async function listedWorkspaces(
       ? Promise.resolve(contextOverride)
       : orca.host.call('workspace.readContext', {})
   ]);
-  const projectById = new Map<string, { name: string; path: string }>();
+  const projectById = new Map<string, { name: string; path: string; hostId: string | null }>();
   for (const project of projectListed.projects ?? []) {
     if (project.id) {
-      projectById.set(project.id, { name: project.name, path: project.path });
+      projectById.set(project.id, { name: project.name, path: project.path, hostId: project.hostId ?? null });
     }
   }
 
@@ -280,7 +293,9 @@ async function listedWorkspaces(
         project: projectName,
         projectId: workspace.projectId ?? null,
         projectPath: projectMeta?.path ?? null,
+        projectHostId: projectMeta?.hostId ?? null,
         path: workspace.path,
+        hostId: workspace.hostId ?? null,
         branch: workspace.branch ?? null
       };
     });
@@ -289,7 +304,65 @@ async function listedWorkspaces(
   if (focused) {
     mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
   }
-  return { workspaces: mapped, focused };
+  return { workspaces: mapped, focused, context: context ?? null };
+}
+
+function isUnlistedRemoteFocus(listing: WorkspaceListing): boolean {
+  const context = listing.context;
+  if (!context) return false;
+  if (context.workspaceId) {
+    return !listing.workspaces.some((workspace) => workspace.id === context.workspaceId);
+  }
+  return listing.workspaces.length === 0 && context.displayName.length > 0;
+}
+
+function remoteHostError(hostId: string | null): string {
+  const decoded = decodeHostId(hostId ?? '');
+  if ((hostId ?? '').startsWith('ssh:') || decoded.startsWith('ssh:')) {
+    return 'This workspace is on an SSH remote host, so its files are not reachable from this worker and graphify cannot run here.';
+  }
+  if (decoded.startsWith('runtime:wsl:')) {
+    return 'This workspace runs in a WSL runtime this worker cannot read, so graphify cannot run here.';
+  }
+  return 'This workspace is on a remote runtime this worker cannot reach, so graphify cannot run here.';
+}
+
+function decodeHostId(hostId: string): string {
+  try {
+    return decodeURIComponent(hostId);
+  } catch {
+    return hostId;
+  }
+}
+
+function missingWorkspaceIndex(workspaceId: string | undefined, listing: WorkspaceListing): GraphIndex {
+  if (isUnlistedRemoteFocus(listing) && listing.context) {
+    return new GraphIndex(null, null, {
+      workspaceId: workspaceId || listing.context.workspaceId || 'none',
+      workspaceName: listing.context.displayName || 'Remote workspace',
+      graphPath: null,
+      error: UNLISTED_RUNTIME_ERROR
+    });
+  }
+  return new GraphIndex(null, null, {
+    workspaceId: workspaceId || 'none',
+    workspaceName: 'No workspace',
+    graphPath: null,
+    error: NO_WORKSPACE_ERROR
+  });
+}
+
+function unreachableIndex(workspace: ListedWorkspace): GraphIndex {
+  return new GraphIndex(null, null, {
+    workspaceId: workspace.id,
+    workspaceName: workspace.displayLabel,
+    graphPath: null,
+    error: remoteHostError(workspace.hostId)
+  });
+}
+
+function scanCommand(mode: GraphSyncMode): string {
+  return mode === 'extract' ? 'graphify extract . --code-only' : 'graphify update .';
 }
 
 async function focusedWorkspace(
@@ -300,28 +373,29 @@ async function focusedWorkspace(
   return focused;
 }
 
-function resolveDiskGraphDir(workspace: ListedWorkspace, relativeGraphPath: string): string {
-  const workspaceGraphFile = resolveGraphFilePath(workspace.path, relativeGraphPath);
-  if (fs.existsSync(workspaceGraphFile)) {
-    return workspace.path;
+function resolveDiskGraphDir(workspace: ListedWorkspace, relativeGraphPath: string): string | null {
+  const workspaceFs = resolveWorkspaceFsPath(workspace.path, workspace.hostId);
+  if (workspaceFs && fs.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) {
+    return workspaceFs;
   }
   if (workspace.projectPath && workspace.projectPath !== workspace.path) {
-    const projectGraphFile = resolveGraphFilePath(workspace.projectPath, relativeGraphPath);
-    if (fs.existsSync(projectGraphFile)) {
-      return workspace.projectPath;
+    const projectFs = resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId);
+    if (
+      projectFs &&
+      projectFs !== workspaceFs &&
+      fs.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath))
+    ) {
+      return projectFs;
     }
   }
-  return workspace.path;
+  return workspaceFs;
 }
 
 function loadDiskIndex(workspace: ListedWorkspace, relativeGraphPath: string): CacheEntry {
   const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
-  const index = GraphIndex.fromDirectory(
-    graphDir,
-    workspace.id,
-    workspace.displayLabel,
-    relativeGraphPath
-  );
+  const index = graphDir
+    ? GraphIndex.fromDirectory(graphDir, workspace.id, workspace.displayLabel, relativeGraphPath)
+    : unreachableIndex(workspace);
   return {
     index,
     source: 'disk',
@@ -339,6 +413,9 @@ function remember(workspaceId: string, entry: CacheEntry): GraphIndex {
 async function ensureDiskIndex(orca: OrcaWorkerApi, workspace: ListedWorkspace): Promise<GraphIndex> {
   const relativeGraphPath = await readGraphPath(orca);
   const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
+  if (graphDir) {
+    watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath);
+  }
   const existing = cache.get(workspace.id);
   if (
     existing &&
@@ -350,7 +427,6 @@ async function ensureDiskIndex(orca: OrcaWorkerApi, workspace: ListedWorkspace):
     return existing.index;
   }
   const entry = loadDiskIndex(workspace, relativeGraphPath);
-  watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath);
   return remember(workspace.id, entry);
 }
 
@@ -358,26 +434,19 @@ async function resolveIndex(orca: OrcaWorkerApi, workspaceId?: string): Promise<
   if (workspaceId) {
     const cached = cache.get(workspaceId);
     if (cached?.source === 'document') return cached.index;
-    const { workspaces } = await listedWorkspaces(orca);
-    const match = workspaces.find((workspace) => workspace.id === workspaceId);
+    const listing = await listedWorkspaces(orca);
+    const match = listing.workspaces.find((workspace) => workspace.id === workspaceId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
-  } else {
-    const documentEntry = [...cache.values()].find((entry) => entry.source === 'document');
-    const { workspaces } = await listedWorkspaces(orca);
-    if (workspaces.length === 0 && documentEntry) return documentEntry.index;
+    if (listing.focused) return ensureDiskIndex(orca, listing.focused);
+    return missingWorkspaceIndex(workspaceId, listing);
   }
 
-  const focused = await focusedWorkspace(orca);
-  if (!focused) {
-    return new GraphIndex(null, null, {
-      workspaceId: workspaceId || 'none',
-      workspaceName: 'No workspace',
-      graphPath: null,
-      error: 'No workspace is open'
-    });
-  }
-  return ensureDiskIndex(orca, focused);
+  const documentEntry = [...cache.values()].find((entry) => entry.source === 'document');
+  const listing = await listedWorkspaces(orca);
+  if (listing.workspaces.length === 0 && documentEntry) return documentEntry.index;
+  if (!listing.focused) return missingWorkspaceIndex(undefined, listing);
+  return ensureDiskIndex(orca, listing.focused);
 }
 
 async function summarize(
@@ -391,7 +460,8 @@ async function summarize(
   if (typeof input.rawGraphText === 'string') {
     const { workspaces } = await listedWorkspaces(orca).catch(() => ({
       workspaces: [] as ListedWorkspace[],
-      focused: null
+      focused: null,
+      context: null
     }));
     const match = input.workspaceId
       ? workspaces.find((workspace) => workspace.id === input.workspaceId)
@@ -420,13 +490,14 @@ async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]>
   const relativeGraphPath = await readGraphPath(orca);
   const { workspaces } = await listedWorkspaces(orca);
   return workspaces.map((workspace) => {
-    const wsGraphFile = resolveGraphFilePath(workspace.path, relativeGraphPath);
-    const projectGraphFile =
+    const workspaceFs = resolveWorkspaceFsPath(workspace.path, workspace.hostId);
+    const projectFs =
       workspace.projectPath && workspace.projectPath !== workspace.path
-        ? resolveGraphFilePath(workspace.projectPath, relativeGraphPath)
+        ? resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId)
         : null;
     const hasGraph =
-      fs.existsSync(wsGraphFile) || Boolean(projectGraphFile && fs.existsSync(projectGraphFile));
+      (workspaceFs != null && fs.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) ||
+      (projectFs != null && fs.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath)));
     return {
       id: workspace.id,
       name: workspace.displayLabel,
@@ -438,19 +509,14 @@ async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]>
 }
 
 async function reloadWorkspace(orca: OrcaWorkerApi, workspaceId?: string): Promise<GraphSummary> {
-  const { workspaces, focused } = await listedWorkspaces(orca);
+  const listing = await listedWorkspaces(orca);
   const target = workspaceId
-    ? workspaces.find((workspace) => workspace.id === workspaceId)
-    : focused;
+    ? listing.workspaces.find((workspace) => workspace.id === workspaceId)
+    : listing.focused;
   if (!target) {
     const cached = workspaceId ? cache.get(workspaceId) : undefined;
     if (cached) return cached.index.getSummary();
-    return new GraphIndex(null, null, {
-      workspaceId: workspaceId || 'none',
-      workspaceName: 'No workspace',
-      graphPath: null,
-      error: 'No workspace is open'
-    }).getSummary();
+    return missingWorkspaceIndex(workspaceId, listing).getSummary();
   }
   cache.delete(target.id);
   const index = await ensureDiskIndex(orca, target);
@@ -478,22 +544,31 @@ async function syncGraph(
   input: GraphifyRpcMap['graph.sync']['input']
 ): Promise<GraphSyncResult> {
   const mode: GraphSyncMode = input.mode === 'extract' ? 'extract' : 'update';
-  const { workspaces, focused } = await listedWorkspaces(orca);
+  const listing = await listedWorkspaces(orca);
   const target = input.workspaceId
-    ? workspaces.find((workspace) => workspace.id === input.workspaceId)
-    : focused;
+    ? listing.workspaces.find((workspace) => workspace.id === input.workspaceId)
+    : listing.focused;
   if (!target) {
     return {
       ok: false,
       mode,
       durationMs: 0,
-      command: mode === 'extract' ? 'graphify extract . --code-only' : 'graphify update .',
-      error: 'No workspace is open to scan.'
+      command: scanCommand(mode),
+      error: isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
     };
   }
 
   const relativeGraphPath = await readGraphPath(orca);
   const graphDir = resolveDiskGraphDir(target, relativeGraphPath);
+  if (!graphDir) {
+    return {
+      ok: false,
+      mode,
+      durationMs: 0,
+      command: scanCommand(mode),
+      error: remoteHostError(target.hostId)
+    };
+  }
   orca.log(`Running graphify ${mode} in ${graphDir}`);
   const result = await runGraphifySync(graphDir, mode, relativeGraphPath);
   if (!result.ok) {

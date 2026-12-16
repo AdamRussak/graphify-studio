@@ -7917,6 +7917,9 @@ function readNavSignal(filePath = NAV_BRIDGE_FILE) {
   }
 }
 
+// ../../packages/core/dist/remote-workspace.js
+import fs4 from "node:fs";
+
 // src/mcp.ts
 var PROTOCOL_VERSION = "2024-11-05";
 var SERVER_INFO = { name: "graphify-studio", version: PLUGIN_VERSION };

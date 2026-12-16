@@ -2008,7 +2008,7 @@ var require_graphology_shortest_path = __commonJS({
 });
 
 // src/worker.ts
-import fs4 from "node:fs";
+import fs5 from "node:fs";
 import path4 from "node:path";
 
 // ../../packages/core/dist/loader.js
@@ -8024,8 +8024,66 @@ function readNavSignal(filePath = NAV_BRIDGE_FILE) {
   }
 }
 
+// ../../packages/core/dist/remote-workspace.js
+import fs4 from "node:fs";
+function resolveWorkspaceFsPath(workspacePath, hostId, platform = process.platform) {
+  if (hostId == null || hostId.length === 0 || hostId === "local") {
+    return workspacePath;
+  }
+  const decoded = decodeHostId(hostId);
+  if (hostId.startsWith("ssh:") || decoded.startsWith("ssh:")) {
+    return null;
+  }
+  const distro = wslDistro(decoded);
+  if (!distro) {
+    return pathIsReachable(workspacePath) ? workspacePath : null;
+  }
+  if (isWslUnc(workspacePath)) {
+    return workspacePath;
+  }
+  if (platform === "win32" && isPosixAbsolute(workspacePath)) {
+    return toWslUnc(distro, workspacePath);
+  }
+  if (pathIsReachable(workspacePath)) {
+    return workspacePath;
+  }
+  return null;
+}
+function decodeHostId(hostId) {
+  try {
+    return decodeURIComponent(hostId);
+  } catch {
+    return hostId;
+  }
+}
+function wslDistro(decodedHostId) {
+  const match = /^runtime:wsl:(.+)$/i.exec(decodedHostId);
+  const distro = match?.[1]?.trim() ?? "";
+  return distro.length > 0 ? distro : null;
+}
+function isWslUnc(workspacePath) {
+  return /^\\\\wsl\.localhost\\/i.test(workspacePath) || /^\\\\wsl\$\\/i.test(workspacePath);
+}
+function isPosixAbsolute(workspacePath) {
+  return workspacePath.startsWith("/") && !workspacePath.startsWith("//");
+}
+function toWslUnc(distro, workspacePath) {
+  const rest = workspacePath.replace(/^\/+/, "").split("/").join("\\");
+  return `\\\\wsl.localhost\\${distro}\\${rest}`;
+}
+function pathIsReachable(workspacePath) {
+  try {
+    return fs4.existsSync(workspacePath);
+  } catch {
+    return false;
+  }
+}
+
 // src/worker.ts
 var DEFAULT_GRAPH_PATH = "graphify-out/graph.json";
+var NO_WORKSPACE_ERROR = "No workspace is open";
+var NO_WORKSPACE_SCAN_ERROR = "No workspace is open to scan.";
+var UNLISTED_RUNTIME_ERROR = "The focused workspace is open in a remote runtime (WSL or SSH) that this worker cannot reach.";
 var WATCH_DEBOUNCE_MS = 300;
 var LAUNCHABLE_AGENTS = /* @__PURE__ */ new Set([
   "claude",
@@ -8177,7 +8235,7 @@ async function listedWorkspaces(orca, contextOverride) {
   const projectById = /* @__PURE__ */ new Map();
   for (const project of projectListed.projects ?? []) {
     if (project.id) {
-      projectById.set(project.id, { name: project.name, path: project.path });
+      projectById.set(project.id, { name: project.name, path: project.path, hostId: project.hostId ?? null });
     }
   }
   const rows = listed.workspaces ?? [];
@@ -8192,7 +8250,9 @@ async function listedWorkspaces(orca, contextOverride) {
       project: projectName,
       projectId: workspace.projectId ?? null,
       projectPath: projectMeta?.path ?? null,
+      projectHostId: projectMeta?.hostId ?? null,
       path: workspace.path,
+      hostId: workspace.hostId ?? null,
       branch: workspace.branch ?? null
     };
   });
@@ -8200,33 +8260,80 @@ async function listedWorkspaces(orca, contextOverride) {
   if (focused) {
     mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
   }
-  return { workspaces: mapped, focused };
+  return { workspaces: mapped, focused, context: context ?? null };
+}
+function isUnlistedRemoteFocus(listing) {
+  const context = listing.context;
+  if (!context) return false;
+  if (context.workspaceId) {
+    return !listing.workspaces.some((workspace) => workspace.id === context.workspaceId);
+  }
+  return listing.workspaces.length === 0 && context.displayName.length > 0;
+}
+function remoteHostError(hostId) {
+  const decoded = decodeHostId2(hostId ?? "");
+  if ((hostId ?? "").startsWith("ssh:") || decoded.startsWith("ssh:")) {
+    return "This workspace is on an SSH remote host, so its files are not reachable from this worker and graphify cannot run here.";
+  }
+  if (decoded.startsWith("runtime:wsl:")) {
+    return "This workspace runs in a WSL runtime this worker cannot read, so graphify cannot run here.";
+  }
+  return "This workspace is on a remote runtime this worker cannot reach, so graphify cannot run here.";
+}
+function decodeHostId2(hostId) {
+  try {
+    return decodeURIComponent(hostId);
+  } catch {
+    return hostId;
+  }
+}
+function missingWorkspaceIndex(workspaceId, listing) {
+  if (isUnlistedRemoteFocus(listing) && listing.context) {
+    return new GraphIndex(null, null, {
+      workspaceId: workspaceId || listing.context.workspaceId || "none",
+      workspaceName: listing.context.displayName || "Remote workspace",
+      graphPath: null,
+      error: UNLISTED_RUNTIME_ERROR
+    });
+  }
+  return new GraphIndex(null, null, {
+    workspaceId: workspaceId || "none",
+    workspaceName: "No workspace",
+    graphPath: null,
+    error: NO_WORKSPACE_ERROR
+  });
+}
+function unreachableIndex(workspace) {
+  return new GraphIndex(null, null, {
+    workspaceId: workspace.id,
+    workspaceName: workspace.displayLabel,
+    graphPath: null,
+    error: remoteHostError(workspace.hostId)
+  });
+}
+function scanCommand(mode) {
+  return mode === "extract" ? "graphify extract . --code-only" : "graphify update .";
 }
 async function focusedWorkspace(orca, contextOverride) {
   const { focused } = await listedWorkspaces(orca, contextOverride);
   return focused;
 }
 function resolveDiskGraphDir(workspace, relativeGraphPath) {
-  const workspaceGraphFile = resolveGraphFilePath(workspace.path, relativeGraphPath);
-  if (fs4.existsSync(workspaceGraphFile)) {
-    return workspace.path;
+  const workspaceFs = resolveWorkspaceFsPath(workspace.path, workspace.hostId);
+  if (workspaceFs && fs5.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) {
+    return workspaceFs;
   }
   if (workspace.projectPath && workspace.projectPath !== workspace.path) {
-    const projectGraphFile = resolveGraphFilePath(workspace.projectPath, relativeGraphPath);
-    if (fs4.existsSync(projectGraphFile)) {
-      return workspace.projectPath;
+    const projectFs = resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId);
+    if (projectFs && projectFs !== workspaceFs && fs5.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath))) {
+      return projectFs;
     }
   }
-  return workspace.path;
+  return workspaceFs;
 }
 function loadDiskIndex(workspace, relativeGraphPath) {
   const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
-  const index = GraphIndex.fromDirectory(
-    graphDir,
-    workspace.id,
-    workspace.displayLabel,
-    relativeGraphPath
-  );
+  const index = graphDir ? GraphIndex.fromDirectory(graphDir, workspace.id, workspace.displayLabel, relativeGraphPath) : unreachableIndex(workspace);
   return {
     index,
     source: "disk",
@@ -8242,44 +8349,40 @@ function remember(workspaceId, entry) {
 async function ensureDiskIndex(orca, workspace) {
   const relativeGraphPath = await readGraphPath(orca);
   const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
+  if (graphDir) {
+    watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath);
+  }
   const existing = cache.get(workspace.id);
   if (existing && existing.source === "disk" && existing.workspacePath === workspace.path && existing.graphDir === graphDir && existing.relativeGraphPath === relativeGraphPath) {
     return existing.index;
   }
   const entry = loadDiskIndex(workspace, relativeGraphPath);
-  watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath);
   return remember(workspace.id, entry);
 }
 async function resolveIndex(orca, workspaceId) {
   if (workspaceId) {
     const cached = cache.get(workspaceId);
     if (cached?.source === "document") return cached.index;
-    const { workspaces } = await listedWorkspaces(orca);
-    const match = workspaces.find((workspace) => workspace.id === workspaceId);
+    const listing2 = await listedWorkspaces(orca);
+    const match = listing2.workspaces.find((workspace) => workspace.id === workspaceId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
-  } else {
-    const documentEntry = [...cache.values()].find((entry) => entry.source === "document");
-    const { workspaces } = await listedWorkspaces(orca);
-    if (workspaces.length === 0 && documentEntry) return documentEntry.index;
+    if (listing2.focused) return ensureDiskIndex(orca, listing2.focused);
+    return missingWorkspaceIndex(workspaceId, listing2);
   }
-  const focused = await focusedWorkspace(orca);
-  if (!focused) {
-    return new GraphIndex(null, null, {
-      workspaceId: workspaceId || "none",
-      workspaceName: "No workspace",
-      graphPath: null,
-      error: "No workspace is open"
-    });
-  }
-  return ensureDiskIndex(orca, focused);
+  const documentEntry = [...cache.values()].find((entry) => entry.source === "document");
+  const listing = await listedWorkspaces(orca);
+  if (listing.workspaces.length === 0 && documentEntry) return documentEntry.index;
+  if (!listing.focused) return missingWorkspaceIndex(void 0, listing);
+  return ensureDiskIndex(orca, listing.focused);
 }
 async function summarize(orca, input) {
   const filter = input.language || input.folder ? { language: input.language, folder: input.folder } : void 0;
   if (typeof input.rawGraphText === "string") {
     const { workspaces } = await listedWorkspaces(orca).catch(() => ({
       workspaces: [],
-      focused: null
+      focused: null,
+      context: null
     }));
     const match = input.workspaceId ? workspaces.find((workspace) => workspace.id === input.workspaceId) : void 0;
     const workspaceId = input.workspaceId || match?.id || "document";
@@ -8305,9 +8408,9 @@ async function listWorkspaceInfos(orca) {
   const relativeGraphPath = await readGraphPath(orca);
   const { workspaces } = await listedWorkspaces(orca);
   return workspaces.map((workspace) => {
-    const wsGraphFile = resolveGraphFilePath(workspace.path, relativeGraphPath);
-    const projectGraphFile = workspace.projectPath && workspace.projectPath !== workspace.path ? resolveGraphFilePath(workspace.projectPath, relativeGraphPath) : null;
-    const hasGraph = fs4.existsSync(wsGraphFile) || Boolean(projectGraphFile && fs4.existsSync(projectGraphFile));
+    const workspaceFs = resolveWorkspaceFsPath(workspace.path, workspace.hostId);
+    const projectFs = workspace.projectPath && workspace.projectPath !== workspace.path ? resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId) : null;
+    const hasGraph = workspaceFs != null && fs5.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath)) || projectFs != null && fs5.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath));
     return {
       id: workspace.id,
       name: workspace.displayLabel,
@@ -8318,17 +8421,12 @@ async function listWorkspaceInfos(orca) {
   });
 }
 async function reloadWorkspace(orca, workspaceId) {
-  const { workspaces, focused } = await listedWorkspaces(orca);
-  const target = workspaceId ? workspaces.find((workspace) => workspace.id === workspaceId) : focused;
+  const listing = await listedWorkspaces(orca);
+  const target = workspaceId ? listing.workspaces.find((workspace) => workspace.id === workspaceId) : listing.focused;
   if (!target) {
     const cached = workspaceId ? cache.get(workspaceId) : void 0;
     if (cached) return cached.index.getSummary();
-    return new GraphIndex(null, null, {
-      workspaceId: workspaceId || "none",
-      workspaceName: "No workspace",
-      graphPath: null,
-      error: "No workspace is open"
-    }).getSummary();
+    return missingWorkspaceIndex(workspaceId, listing).getSummary();
   }
   cache.delete(target.id);
   const index = await ensureDiskIndex(orca, target);
@@ -8351,19 +8449,28 @@ async function reloadFocused(orca) {
 }
 async function syncGraph(orca, input) {
   const mode = input.mode === "extract" ? "extract" : "update";
-  const { workspaces, focused } = await listedWorkspaces(orca);
-  const target = input.workspaceId ? workspaces.find((workspace) => workspace.id === input.workspaceId) : focused;
+  const listing = await listedWorkspaces(orca);
+  const target = input.workspaceId ? listing.workspaces.find((workspace) => workspace.id === input.workspaceId) : listing.focused;
   if (!target) {
     return {
       ok: false,
       mode,
       durationMs: 0,
-      command: mode === "extract" ? "graphify extract . --code-only" : "graphify update .",
-      error: "No workspace is open to scan."
+      command: scanCommand(mode),
+      error: isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
     };
   }
   const relativeGraphPath = await readGraphPath(orca);
   const graphDir = resolveDiskGraphDir(target, relativeGraphPath);
+  if (!graphDir) {
+    return {
+      ok: false,
+      mode,
+      durationMs: 0,
+      command: scanCommand(mode),
+      error: remoteHostError(target.hostId)
+    };
+  }
   orca.log(`Running graphify ${mode} in ${graphDir}`);
   const result = await runGraphifySync(graphDir, mode, relativeGraphPath);
   if (!result.ok) {
@@ -8402,9 +8509,9 @@ function watchGraphFile(orca, workspaceId, graphDir, relativeGraphPath) {
   const dir = path4.dirname(target);
   const fileName = path4.basename(target);
   if (watchedDirs.has(dir)) return;
-  if (!fs4.existsSync(dir)) return;
+  if (!fs5.existsSync(dir)) return;
   try {
-    const watcher = fs4.watch(dir, (_event, filename) => {
+    const watcher = fs5.watch(dir, (_event, filename) => {
       if (filename && filename !== fileName && filename !== ".graphify_analysis.json") return;
       scheduleReload(orca, workspaceId);
     });
@@ -8570,7 +8677,7 @@ function startNavWatch(orca) {
   try {
     const current = readNavSignal();
     if (current && current.ts > lastNavTs) lastNavTs = current.ts;
-    const watcher = fs4.watch(dir, (_event, filename) => {
+    const watcher = fs5.watch(dir, (_event, filename) => {
       if (filename && filename !== base && !String(filename).endsWith(base)) return;
       forwardNavSignal(orca);
     });

@@ -16,11 +16,13 @@ export interface OrcaPluginApi {
   on?(event: string, handler: (payload: unknown) => void): (() => void) | void;
 }
 
+type OrcaDocumentValue = string | { content?: string | { kind?: string; text?: string }; text?: string } | null;
+
 export interface OrcaDocumentApi {
-  get(): Promise<string | { content?: string | { kind?: string; text?: string }; text?: string } | null>;
+  get(): Promise<OrcaDocumentValue>;
   onDidChange?(
-    handler: (doc: string | { content?: string | { kind?: string; text?: string }; text?: string }) => void
-  ): (() => void) | void;
+    handler: (doc: OrcaDocumentValue) => void
+  ): (() => void) | { dispose?: () => void } | void;
 }
 
 export interface OrcaFilesApi {
@@ -39,9 +41,7 @@ export interface OrcaGlobal {
   document?: OrcaDocumentApi;
 }
 
-function extractDocumentText(
-  doc: string | { content?: string | { kind?: string; text?: string }; text?: string } | null | undefined
-): string | null {
+function extractDocumentText(doc: OrcaDocumentValue | undefined): string | null {
   if (typeof doc === 'string') return doc;
   if (doc && typeof doc === 'object') {
     if (typeof doc.content === 'string') return doc.content;
@@ -51,6 +51,11 @@ function extractDocumentText(
     if (typeof doc.text === 'string') return doc.text;
   }
   return null;
+}
+
+function nonEmptyDocumentText(doc: OrcaDocumentValue | undefined): string | null {
+  const text = extractDocumentText(doc);
+  return text && text.length > 0 ? text : null;
 }
 
 function normalizeThemeMode(payload: unknown): 'dark' | 'light' | null {
@@ -85,15 +90,52 @@ export function createOrcaBridge(
   surface: 'panel' | 'editor'
 ): HostBridge {
   let cachedDocPromise: Promise<string | null> | null = null;
+  let publishDocumentText: (text: string) => void = () => {};
 
   const readDocumentOnce = (): Promise<string | null> => {
     if (!orca.document) return Promise.resolve(null);
-    if (!cachedDocPromise) {
-      cachedDocPromise = orca.document
-        .get()
-        .then((res) => extractDocumentText(res))
-        .catch(() => null);
+    if (cachedDocPromise) return cachedDocPromise;
+
+    let resolveReady: (value: string | null) => void = () => {};
+    let settled = false;
+    cachedDocPromise = new Promise<string | null>((resolve) => {
+      resolveReady = resolve;
+    });
+
+    const finish = (text: string): void => {
+      if (settled) {
+        cachedDocPromise = Promise.resolve(text);
+        return;
+      }
+      settled = true;
+      resolveReady(text);
+    };
+    publishDocumentText = finish;
+
+    const giveUp = (): void => {
+      if (settled) return;
+      settled = true;
+      resolveReady(null);
+    };
+
+    if (orca.document.onDidChange) {
+      orca.document.onDidChange((doc) => {
+        const text = nonEmptyDocumentText(doc);
+        if (text) finish(text);
+      });
     }
+
+    void orca.document
+      .get()
+      .then((res) => {
+        const text = nonEmptyDocumentText(res);
+        if (text) finish(text);
+        else if (!orca.document?.onDidChange) giveUp();
+      })
+      .catch(() => {
+        if (!orca.document?.onDidChange) giveUp();
+      });
+
     return cachedDocPromise;
   };
 
@@ -154,9 +196,9 @@ export function createOrcaBridge(
 
       if (surface === 'editor' && orca.document?.onDidChange) {
         const unsubDoc = orca.document.onDidChange((doc) => {
-          const rawGraphText = extractDocumentText(doc);
+          const rawGraphText = nonEmptyDocumentText(doc);
           if (!rawGraphText) return;
-          cachedDocPromise = Promise.resolve(rawGraphText);
+          publishDocumentText(rawGraphText);
           void orca.plugin
             .request('graph.summary', { rawGraphText })
             .then((summary) => {
@@ -171,6 +213,9 @@ export function createOrcaBridge(
             });
         });
         if (typeof unsubDoc === 'function') cleanups.push(unsubDoc);
+        else if (unsubDoc && typeof unsubDoc.dispose === 'function') {
+          cleanups.push(() => unsubDoc.dispose?.());
+        }
       }
 
       return () => {

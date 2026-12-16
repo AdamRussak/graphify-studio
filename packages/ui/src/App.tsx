@@ -26,6 +26,7 @@ export function App({ bridge: providedBridge }: AppProps) {
   const bridge = useMemo(() => providedBridge ?? detectHostBridge(), [providedBridge]);
   const shellRef = useRef<HTMLDivElement>(null);
   const exportFnRef = useRef<(() => Promise<void>) | null>(null);
+  const editorDocumentRef = useRef<string | null>(null);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [activeWorkspaceId, setActiveWorkspaceId] = useState<string>('');
@@ -112,6 +113,15 @@ export function App({ bridge: providedBridge }: AppProps) {
       rawGraphText?: string | null,
       filterOverride?: { language: string | null; folder: string | null }
     ) => {
+      const supplied =
+        typeof rawGraphText === 'string' && rawGraphText.length > 0 ? rawGraphText : null;
+      if (supplied) editorDocumentRef.current = supplied;
+      const editorText = supplied ?? editorDocumentRef.current;
+      if (bridge.surface === 'editor' && !editorText) {
+        setLoading(false);
+        setIsRefreshing(false);
+        return;
+      }
       setIsRefreshing(true);
       setErrorBanner(null);
       const lang = filterOverride ? filterOverride.language : activeLanguageRef.current;
@@ -119,7 +129,7 @@ export function App({ bridge: providedBridge }: AppProps) {
       try {
         const nextSummary = await bridge.request('graph.summary', {
           workspaceId: workspaceId || undefined,
-          rawGraphText: rawGraphText ?? undefined,
+          rawGraphText: bridge.surface === 'editor' ? editorText ?? undefined : rawGraphText ?? undefined,
           language: lang || undefined,
           folder: fld || undefined
         });
