@@ -1,0 +1,195 @@
+name: 'Setup Orca CLI'
+description: 'Downloads, verifies SHA-256, and installs the Orca CLI (deb or server flavor).'
+
+inputs:
+  version:
+    description: 'Orca version to install (semver without leading "v", or "latest"). Defaults to .github/orca-version.json.'
+    required: false
+    default: ''
+  flavor:
+    description: 'Package flavor to install: "deb" or "server".'
+    required: false
+    default: 'deb'
+
+outputs:
+  orca-bin:
+    description: 'Path to the installed orca CLI binary.'
+    value: ${{ steps.locate.outputs.orca-bin }}
+  version:
+    description: 'Resolved Orca version.'
+    value: ${{ steps.resolve.outputs.version }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve Orca version and expected SHA-256
+      id: resolve
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_FLAVOR: ${{ inputs.flavor }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+
+        if [[ "$INPUT_FLAVOR" != "deb" && "$INPUT_FLAVOR" != "server" ]]; then
+          echo "::error::Unsupported flavor '$INPUT_FLAVOR'. Expected 'deb' or 'server'."
+          exit 1
+        fi
+
+        PIN_FILE="${GITHUB_WORKSPACE:-.}/.github/orca-version.json"
+        if [[ ! -f "$PIN_FILE" ]]; then
+          echo "::error::Missing $PIN_FILE"
+          exit 1
+        fi
+
+        PINNED_VERSION="$(node -e "const fs = require('fs'); console.log(JSON.parse(fs.readFileSync(process.argv[1], 'utf8')).version);" "$PIN_FILE")"
+        PINNED_DEB_SHA="$(node -e "const fs = require('fs'); console.log(JSON.parse(fs.readFileSync(process.argv[1], 'utf8')).debSha256 || '');" "$PIN_FILE")"
+        PINNED_SERVER_SHA="$(node -e "const fs = require('fs'); console.log(JSON.parse(fs.readFileSync(process.argv[1], 'utf8')).serverSha256 || '');" "$PIN_FILE")"
+
+        RAW_VERSION="${INPUT_VERSION:-$PINNED_VERSION}"
+        EXPECTED_SHA=""
+
+        if [[ "$RAW_VERSION" == "latest" ]]; then
+          AUTH_HEADER=()
+          if [[ -n "$GH_TOKEN" ]]; then
+            AUTH_HEADER=(-H "Authorization: Bearer $GH_TOKEN")
+          fi
+          RELEASE_JSON="$(curl --retry 3 --fail -fsSL "${AUTH_HEADER[@]}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/stablyai/orca/releases/latest")"
+          TAG_NAME="$(node -e "const data = JSON.parse(process.argv[1]); console.log(data.tag_name);" "$RELEASE_JSON")"
+          VERSION="${TAG_NAME#v}"
+          if [[ "$INPUT_FLAVOR" == "server" ]]; then
+            SUMS_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
+            EXPECTED_SHA="$(curl --retry 3 --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
+            if [[ -z "$EXPECTED_SHA" ]]; then
+              echo "::error::Failed to find orca-server-linux-x64.tar.gz checksum in $SUMS_URL"
+              exit 1
+            fi
+          fi
+        else
+          VERSION="${RAW_VERSION#v}"
+          if [[ "$VERSION" == "$PINNED_VERSION" ]]; then
+            if [[ "$INPUT_FLAVOR" == "deb" ]]; then
+              EXPECTED_SHA="$PINNED_DEB_SHA"
+            else
+              EXPECTED_SHA="$PINNED_SERVER_SHA"
+            fi
+          elif [[ "$INPUT_FLAVOR" == "server" ]]; then
+            SUMS_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
+            EXPECTED_SHA="$(curl --retry 3 --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
+          fi
+        fi
+
+        if [[ "$INPUT_FLAVOR" == "deb" ]]; then
+          ASSET_NAME="orca-ide_${VERSION}_amd64.deb"
+        else
+          ASSET_NAME="orca-server-linux-x64.tar.gz"
+        fi
+
+        DOWNLOAD_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/${ASSET_NAME}"
+
+        {
+          echo "version=$VERSION"
+          echo "expected-sha=$EXPECTED_SHA"
+          echo "asset-name=$ASSET_NAME"
+          echo "download-url=$DOWNLOAD_URL"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Cache Orca download
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/orca-cache
+        key: orca-${{ runner.os }}-${{ steps.resolve.outputs.version }}-${{ inputs.flavor }}
+
+    - name: Download and verify Orca package
+      shell: bash
+      env:
+        ASSET_NAME: ${{ steps.resolve.outputs.asset-name }}
+        DOWNLOAD_URL: ${{ steps.resolve.outputs.download-url }}
+        EXPECTED_SHA: ${{ steps.resolve.outputs.expected-sha }}
+      run: |
+        set -euo pipefail
+        CACHE_DIR="${RUNNER_TEMP}/orca-cache"
+        ASSET_PATH="${CACHE_DIR}/${ASSET_NAME}"
+        mkdir -p "$CACHE_DIR"
+
+        if [[ ! -f "$ASSET_PATH" ]]; then
+          curl --retry 3 --fail -fsSL -o "$ASSET_PATH" "$DOWNLOAD_URL"
+        fi
+
+        if [[ -n "$EXPECTED_SHA" ]]; then
+          echo "${EXPECTED_SHA}  ${ASSET_PATH}" | sha256sum -c -
+        else
+          COMPUTED_SHA="$(sha256sum "$ASSET_PATH" | awk '{ print $1 }')"
+          echo "::warning::No published checksum for ${ASSET_NAME} (version=${{ steps.resolve.outputs.version }}); computed SHA-256: ${COMPUTED_SHA}"
+        fi
+
+    - name: Install Orca
+      shell: bash
+      env:
+        INPUT_FLAVOR: ${{ inputs.flavor }}
+        ASSET_NAME: ${{ steps.resolve.outputs.asset-name }}
+      run: |
+        set -euo pipefail
+        CACHE_DIR="${RUNNER_TEMP}/orca-cache"
+        if [[ "$INPUT_FLAVOR" == "deb" ]]; then
+          sudo apt-get update
+          (cd "$CACHE_DIR" && sudo apt-get install -y "./${ASSET_NAME}")
+        else
+          EXTRACT_DIR="${RUNNER_TEMP}/orca-server"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          tar -xzf "${CACHE_DIR}/${ASSET_NAME}" -C "$EXTRACT_DIR"
+        fi
+
+    - name: Locate Orca CLI, add to PATH, and smoke-check
+      id: locate
+      shell: bash
+      env:
+        INPUT_FLAVOR: ${{ inputs.flavor }}
+        VERSION: ${{ steps.resolve.outputs.version }}
+      run: |
+        set -euo pipefail
+        ORCA_TARGET=""
+
+        if [[ "$INPUT_FLAVOR" == "deb" ]]; then
+          for candidate in \
+            /opt/Orca/resources/bin/orca-ide \
+            /opt/orca-ide/resources/bin/orca-ide \
+            /opt/orca/resources/bin/orca-ide \
+            /usr/bin/orca-ide; do
+            if [[ -x "$candidate" ]]; then
+              ORCA_TARGET="$candidate"
+              break
+            fi
+          done
+        else
+          candidate="${RUNNER_TEMP}/orca-server/orca-server-${VERSION}-linux-x64/bin/orca-ide"
+          if [[ -x "$candidate" ]]; then
+            ORCA_TARGET="$candidate"
+          else
+            ORCA_TARGET="$(find "${RUNNER_TEMP}/orca-server" -maxdepth 4 -type f -name 'orca-ide' -perm -111 | head -n 1 || true)"
+          fi
+        fi
+
+        if [[ -z "$ORCA_TARGET" ]]; then
+          echo "::error::Could not locate Orca CLI binary after installing flavor=${INPUT_FLAVOR}"
+          exit 1
+        fi
+
+        # Expose as `orca` in a dedicated bin dir prepended to PATH so it shadows
+        # GNOME's /usr/bin/orca screen reader on Linux runners.
+        BIN_DIR="${RUNNER_TEMP}/orca-bin"
+        mkdir -p "$BIN_DIR"
+        ln -sfn "$ORCA_TARGET" "${BIN_DIR}/orca"
+        ln -sfn "$ORCA_TARGET" "${BIN_DIR}/orca-ide"
+
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+        echo "orca-bin=${BIN_DIR}/orca" >> "$GITHUB_OUTPUT"
+
+        PATH="${BIN_DIR}:${PATH}"
+        echo "Resolved Orca CLI target: ${ORCA_TARGET}"
+        echo "which orca: $(command -v orca)"
+        orca --version
