@@ -114,6 +114,10 @@ Explain how this code works, its responsibilities, and key dependencies based on
 
 ![The context packet lands in the agent's chat with the prompt and exact file:line references, ready to edit or send.](assets/02-packet-in-chat.png)
 
+Here's the whole flow, from **Ask / Send** to the agent's reply:
+
+![Pick a symbol, choose Ask / Send, then Send Now, and the agent answers using the graph context.](assets/chat-bridge-demo.gif)
+
 ### Pin Basket
 
 Pin symbols from the Inspector, the DAG or the Community Map, and they collect in a floating Pin Basket. When you send the basket, Graphify Studio adds the shortest paths that connect the pinned symbols, so the agent sees how they relate as well as what they are.
