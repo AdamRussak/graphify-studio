@@ -2012,7 +2012,7 @@ import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // plugin-version:plugin-version
-var PLUGIN_VERSION = "0.1.3";
+var PLUGIN_VERSION = "0.1.4";
 
 // ../../packages/core/dist/loader.js
 import { execFileSync } from "node:child_process";
@@ -6533,6 +6533,7 @@ var GraphIndex = class _GraphIndex {
   nodesByFile = /* @__PURE__ */ new Map();
   nodesByCommunity = /* @__PURE__ */ new Map();
   communityLabels = /* @__PURE__ */ new Map();
+  graphifyCommunityNames = /* @__PURE__ */ new Map();
   communityColors = /* @__PURE__ */ new Map();
   rawAnalysisRef;
   availableLanguages = [];
@@ -6617,6 +6618,9 @@ var GraphIndex = class _GraphIndex {
         continue;
       const community = rn.community !== void 0 && rn.community !== null ? String(rn.community) : "unassigned";
       const sourceFile = rn.source_file ? normalizePath(rn.source_file) : void 0;
+      if (typeof rn.community_name === "string" && rn.community_name.trim() && !this.graphifyCommunityNames.has(community)) {
+        this.graphifyCommunityNames.set(community, rn.community_name.trim());
+      }
       const indexed = {
         id: rn.id,
         label: rn.label || rn.id,
@@ -6716,6 +6720,9 @@ var GraphIndex = class _GraphIndex {
     })));
   }
   deriveCommunityLabel(cid, members, _rawAnalysis) {
+    const graphifyName = this.graphifyCommunityNames.get(cid);
+    if (graphifyName && !/^Community \d+$/.test(graphifyName))
+      return graphifyName;
     if (members.length === 0)
       return `Community ${cid}`;
     const dirCounts = /* @__PURE__ */ new Map();
