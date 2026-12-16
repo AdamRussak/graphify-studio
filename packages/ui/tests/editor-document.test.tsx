@@ -73,6 +73,49 @@ describe('orcaBridge editor document (issue #3)', () => {
   });
 });
 
+describe('orcaBridge editor document timeout (issue #3 review)', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('resolves null after a bounded wait and disposes its listener when no document text ever arrives', async () => {
+    vi.useFakeTimers();
+    let docHandler: DocHandler | undefined;
+    const dispose = vi.fn();
+    const orca = {
+      plugin: { request: vi.fn().mockResolvedValue(null), on: vi.fn(() => () => {}) },
+      document: {
+        get: vi.fn().mockResolvedValue(textDoc('', 0)),
+        onDidChange: vi.fn((handler: DocHandler) => {
+          docHandler = handler;
+          return { dispose };
+        })
+      }
+    };
+
+    const bridge = createOrcaBridge(orca as never, 'editor');
+    let settled = false;
+    let result: string | null | undefined;
+    void bridge.getInitialDocument!().then((value) => {
+      settled = true;
+      result = value;
+    });
+
+    await vi.advanceTimersByTimeAsync(0);
+    // Orca replays the current, still empty, document and nothing else.
+    docHandler?.(textDoc('', 0));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+
+    // Bounded: a minute is far beyond any sensible handshake wait.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(settled).toBe(true);
+    expect(result).toBeNull();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe('App on the editor surface (issue #3)', () => {
   let root: Root | null = null;
   let container: HTMLDivElement | null = null;

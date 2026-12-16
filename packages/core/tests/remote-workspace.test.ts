@@ -123,3 +123,61 @@ describe('orca-plugin.json custom editor matches remote graph.json paths', () =>
     expect(editor?.contentKind === undefined || editor?.contentKind === 'text').toBe(true);
   });
 });
+
+// Review follow-up for #3: platforms other than win32, and path/hostId edge cases.
+describe('resolveWorkspaceFsPath edge cases (issue #3 review)', () => {
+  it.each(['linux', 'darwin'] as const)(
+    'on %s keeps a WSL runtime path only when the worker can already read it',
+    (platform) => {
+      const resolve = resolver();
+      const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-wsl-nonwin-'));
+      try {
+        expect(resolve(temp, 'runtime:wsl%3Adebian', platform)).toBe(temp);
+        expect(resolve('/definitely/not/here/graphify-repo', 'runtime:wsl%3Adebian', platform)).toBeNull();
+        // Never invent a Windows UNC path off Windows.
+        const mapped = resolve('/home/u/repo', 'runtime:wsl%3Adebian', platform);
+        expect(mapped === null || !mapped.startsWith('\\\\')).toBe(true);
+      } finally {
+        fs.rmSync(temp, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('maps a /mnt/<drive> path to a Windows path the worker can read', () => {
+    const resolve = resolver();
+    const mapped = resolve('/mnt/c/Users/me/repo', 'runtime:wsl%3Adebian', 'win32');
+    // Either the drive itself or the same folder through the distro share reaches the files.
+    expect([
+      'C:\\Users\\me\\repo',
+      'c:\\Users\\me\\repo',
+      '\\\\wsl.localhost\\debian\\mnt\\c\\Users\\me\\repo'
+    ]).toContain(mapped);
+  });
+
+  it('keeps spaces in path segments', () => {
+    const resolve = resolver();
+    expect(resolve('/home/u/my repo/app', 'runtime:wsl%3Adebian', 'win32')).toBe(
+      '\\\\wsl.localhost\\debian\\home\\u\\my repo\\app'
+    );
+  });
+
+  it('decodes a fully percent-encoded hostId and encoded distro characters', () => {
+    const resolve = resolver();
+    expect(resolve('/home/u/repo', 'runtime%3Awsl%3ADebian', 'win32')).toBe(
+      '\\\\wsl.localhost\\Debian\\home\\u\\repo'
+    );
+    expect(resolve('/home/u/repo', 'runtime:wsl%3AUbuntu%2D22.04', 'win32')).toBe(
+      '\\\\wsl.localhost\\Ubuntu-22.04\\home\\u\\repo'
+    );
+  });
+
+  it('drops trailing slashes and collapses repeated slashes', () => {
+    const resolve = resolver();
+    expect(resolve('/home/u/repo/', 'runtime:wsl%3Adebian', 'win32')).toBe(
+      '\\\\wsl.localhost\\debian\\home\\u\\repo'
+    );
+    expect(resolve('/home//u///repo//', 'runtime:wsl%3Adebian', 'win32')).toBe(
+      '\\\\wsl.localhost\\debian\\home\\u\\repo'
+    );
+  });
+});
