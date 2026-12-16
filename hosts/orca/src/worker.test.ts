@@ -808,13 +808,21 @@ test('issue #3: a WSL runtime workspace whose path the worker can reach loads gr
 // distro listing and the distro root (default `\\wsl.localhost\<distro>`):
 //
 //   __setWslProbeForTests(probe: {
-//     platform?: NodeJS.Platform; listDistros?: () => string[]; distroRoot?: (distro: string) => string
+//     platform?: NodeJS.Platform;
+//     listDistros?: () => string[];   // used as is, not cached
+//     readdir?: (root: string) => Promise<Array<{ name: string; isFile(): boolean }>>;
+//                                     // builds one createWslDistroLister({ readdir, timeoutMs }), kept
+//                                     // until the next __setWslProbeForTests call
+//     distroRoot?: (distro: string, root: string) => string;   // root: the share it was listed under
+//     timeoutMs?: number;
 //   } | null): void
 
 type WslProbe = {
   platform?: NodeJS.Platform;
   listDistros?: () => string[];
-  distroRoot?: (distro: string) => string;
+  readdir?: (root: string) => Promise<Array<{ name: string; isFile(): boolean }>>;
+  distroRoot?: (distro: string, root: string) => string;
+  timeoutMs?: number;
 };
 
 function setWslProbe(probe: WslProbe | null): void {
@@ -848,6 +856,7 @@ function fakeWslRoot(distros: Record<string, object | null>): string {
 }
 
 function derivedHost(options: {
+  projectList?: () => never;
   workspaceId?: string;
   workspaces?: unknown[];
   projects?: unknown[];
@@ -863,7 +872,7 @@ function derivedHost(options: {
         terminals: []
       }),
       'workspace.list': () => ({ workspaces: options.workspaces ?? [], truncated: false }),
-      'project.list': () => ({ projects: options.projects ?? [], truncated: false }),
+      'project.list': options.projectList ?? (() => ({ projects: options.projects ?? [], truncated: false })),
       'statusBar.update': () => ({ ok: true })
     }
   });
@@ -1065,5 +1074,100 @@ test('issue #3 id fallback: graph.sync never runs graphify against the derived p
     process.env.PATH = previousPath;
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: a distro listed only under \\\\wsl$\\ loads its graph from that share, listed once', async () => {
+  const localhostRoot = fakeWslRoot({ Debian: ONE_NODE_GRAPH });
+  const legacyRoot = fakeWslRoot({ Debian: SAMPLE_GRAPH });
+  const reads: string[] = [];
+  setWslProbe({
+    platform: 'win32',
+    readdir: async (root) => {
+      reads.push(root);
+      if (root !== '\\\\wsl$\\') throw new Error('ENOENT');
+      return [{ name: 'Debian', isFile: () => false }];
+    },
+    distroRoot: (distro, root) => path.join(root === '\\\\wsl$\\' ? legacyRoot : localhostRoot, distro)
+  });
+  const mounted = await mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] });
+  try {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, true, summary.error ?? 'expected the derived graph to load');
+    assert.equal(summary.stats.nodes, 3, 'must read the \\\\wsl$\\ share the distro was listed under');
+    await mounted.request('graph.summary', {});
+    assert.deepEqual(reads, ['\\\\wsl.localhost\\', '\\\\wsl$\\'], 'later calls must reuse the cached listing');
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(localhostRoot, { recursive: true, force: true });
+    fs.rmSync(legacyRoot, { recursive: true, force: true });
+  }
+});
+
+/** Fails instead of hanging the suite when the worker waits on a share that never answers. */
+async function withinMs<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`the worker was still blocked after ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test('issue #3 id fallback: a hanging share gives the runtime message within the bound and is not read again', async () => {
+  let reads = 0;
+  setWslProbe({
+    platform: 'win32',
+    readdir: () => {
+      reads += 1;
+      return new Promise(() => {});
+    },
+    timeoutMs: 50
+  });
+  const mounted = await withinMs(
+    2000,
+    mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] })
+  );
+  try {
+    await withinMs(2000, expectRuntimeMessage(mounted));
+    assert.ok(reads > 0, 'the worker must list distros through the readdir seam');
+    const readsAfterFirst = reads;
+    await withinMs(2000, expectRuntimeMessage(mounted));
+    assert.equal(reads, readsAfterFirst, 'the timed-out listing must be cached');
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+  }
+});
+
+test('issue #3 id fallback: a failing project.list keeps the runtime message and never probes WSL', async () => {
+  // Without project.list the host is unknown because of an error: it may well be an SSH project.
+  const root = fakeWslRoot({ debian: SAMPLE_GRAPH });
+  let listings = 0;
+  setWslProbe({
+    platform: 'win32',
+    listDistros: () => {
+      listings += 1;
+      return ['debian'];
+    },
+    distroRoot: (distro) => path.join(root, distro)
+  });
+  const host = derivedHost({
+    projectList: () => {
+      throw new Error('project.list failed');
+    }
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    await expectRuntimeMessage(mounted);
+    assert.equal(listings, 0, 'WSL distros must not be listed when project.list failed');
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
