@@ -8068,7 +8068,7 @@ function isPosixAbsolute(workspacePath) {
   return workspacePath.startsWith("/") && !workspacePath.startsWith("//");
 }
 function toWslUnc(distro, workspacePath) {
-  const rest = workspacePath.replace(/^\/+/, "").split("/").join("\\");
+  const rest = workspacePath.split(/[/\\]+/).filter((segment) => segment.length > 0).join("\\");
   return `\\\\wsl.localhost\\${distro}\\${rest}`;
 }
 function pathIsReachable(workspacePath) {

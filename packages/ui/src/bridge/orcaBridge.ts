@@ -85,6 +85,21 @@ function stripUndefined<T>(value: T): T {
   return clean as T;
 }
 
+const DOCUMENT_HANDSHAKE_MS = 2_000;
+
+function releaseDocumentSubscription(
+  subscription: (() => void) | { dispose?: () => void } | void
+): () => void {
+  if (typeof subscription === 'function') return subscription;
+  if (subscription && typeof subscription.dispose === 'function') {
+    const dispose = subscription.dispose;
+    return () => {
+      dispose();
+    };
+  }
+  return () => {};
+}
+
 export function createOrcaBridge(
   orca: OrcaGlobal,
   surface: 'panel' | 'editor'
@@ -98,31 +113,54 @@ export function createOrcaBridge(
 
     let resolveReady: (value: string | null) => void = () => {};
     let settled = false;
+    let released = false;
+    let release = (): void => {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
     cachedDocPromise = new Promise<string | null>((resolve) => {
       resolveReady = resolve;
     });
 
-    const finish = (text: string): void => {
+    const releaseOnce = (): void => {
+      if (released) return;
+      released = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      release();
+    };
+
+    const finish = (text: string | null): void => {
       if (settled) {
-        cachedDocPromise = Promise.resolve(text);
+        if (text) cachedDocPromise = Promise.resolve(text);
         return;
       }
       settled = true;
+      releaseOnce();
       resolveReady(text);
     };
-    publishDocumentText = finish;
-
-    const giveUp = (): void => {
-      if (settled) return;
-      settled = true;
-      resolveReady(null);
+    publishDocumentText = (text: string) => {
+      finish(text);
     };
 
+    // Arm the deadline before subscribing so a synchronous replay still clears it.
+    timer = setTimeout(() => finish(null), DOCUMENT_HANDSHAKE_MS);
+
+    let listening = false;
+    let replayedText: string | null = null;
     if (orca.document.onDidChange) {
-      orca.document.onDidChange((doc) => {
+      const subscription = orca.document.onDidChange((doc) => {
         const text = nonEmptyDocumentText(doc);
-        if (text) finish(text);
+        if (!text) return;
+        if (!listening) {
+          replayedText = text;
+          return;
+        }
+        finish(text);
       });
+      release = releaseDocumentSubscription(subscription);
+      listening = true;
+      if (replayedText) finish(replayedText);
     }
 
     void orca.document
@@ -130,10 +168,10 @@ export function createOrcaBridge(
       .then((res) => {
         const text = nonEmptyDocumentText(res);
         if (text) finish(text);
-        else if (!orca.document?.onDidChange) giveUp();
+        else if (!orca.document?.onDidChange) finish(null);
       })
       .catch(() => {
-        if (!orca.document?.onDidChange) giveUp();
+        if (!orca.document?.onDidChange) finish(null);
       });
 
     return cachedDocPromise;

@@ -66,7 +66,10 @@ function isPosixAbsolute(workspacePath: string): boolean {
 }
 
 function toWslUnc(distro: string, workspacePath: string): string {
-  const rest = workspacePath.replace(/^\/+/, '').split('/').join('\\');
+  const rest = workspacePath
+    .split(/[/\\]+/)
+    .filter((segment) => segment.length > 0)
+    .join('\\');
   return `\\\\wsl.localhost\\${distro}\\${rest}`;
 }
 
