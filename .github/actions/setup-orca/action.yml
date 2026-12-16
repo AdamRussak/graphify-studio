@@ -59,7 +59,7 @@ runs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/stablyai/orca/releases/latest")"
           TAG_NAME="$(node -e "const data = JSON.parse(process.argv[1]); console.log(data.tag_name);" "$RELEASE_JSON")"
-          VERSION="${TAG_NAME#v}"
+          VERSION="${TAG_NAME#[vV]}"
           if [[ "$INPUT_FLAVOR" == "server" ]]; then
             SUMS_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
             EXPECTED_SHA="$(curl --retry 3 --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
@@ -69,7 +69,7 @@ runs:
             fi
           fi
         else
-          VERSION="${RAW_VERSION#v}"
+          VERSION="${RAW_VERSION#[vV]}"
           if [[ "$VERSION" == "$PINNED_VERSION" ]]; then
             if [[ "$INPUT_FLAVOR" == "deb" ]]; then
               EXPECTED_SHA="$PINNED_DEB_SHA"
@@ -79,7 +79,19 @@ runs:
           elif [[ "$INPUT_FLAVOR" == "server" ]]; then
             SUMS_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
             EXPECTED_SHA="$(curl --retry 3 --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
+            if [[ -z "$EXPECTED_SHA" ]]; then
+              echo "::error::Failed to find orca-server-linux-x64.tar.gz checksum in $SUMS_URL"
+              exit 1
+            fi
+          else
+            echo "::error::Explicit deb version '${VERSION}' does not match pinned version '${PINNED_VERSION}' and has no published checksum."
+            exit 1
           fi
+        fi
+
+        if [[ -z "$EXPECTED_SHA" && ! ( "$RAW_VERSION" == "latest" && "$INPUT_FLAVOR" == "deb" ) ]]; then
+          echo "::error::Missing expected SHA-256 for version=${VERSION}, flavor=${INPUT_FLAVOR}"
+          exit 1
         fi
 
         if [[ "$INPUT_FLAVOR" == "deb" ]]; then
@@ -101,7 +113,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/orca-cache
-        key: orca-${{ runner.os }}-${{ steps.resolve.outputs.version }}-${{ inputs.flavor }}
+        key: orca-${{ runner.os }}-${{ steps.resolve.outputs.version }}-${{ inputs.flavor }}-${{ steps.resolve.outputs.expected-sha || 'none' }}
 
     - name: Download and verify Orca package
       shell: bash
@@ -109,6 +121,7 @@ runs:
         ASSET_NAME: ${{ steps.resolve.outputs.asset-name }}
         DOWNLOAD_URL: ${{ steps.resolve.outputs.download-url }}
         EXPECTED_SHA: ${{ steps.resolve.outputs.expected-sha }}
+        VERSION: ${{ steps.resolve.outputs.version }}
       run: |
         set -euo pipefail
         CACHE_DIR="${RUNNER_TEMP}/orca-cache"
@@ -123,7 +136,7 @@ runs:
           echo "${EXPECTED_SHA}  ${ASSET_PATH}" | sha256sum -c -
         else
           COMPUTED_SHA="$(sha256sum "$ASSET_PATH" | awk '{ print $1 }')"
-          echo "::warning::No published checksum for ${ASSET_NAME} (version=${{ steps.resolve.outputs.version }}); computed SHA-256: ${COMPUTED_SHA}"
+          echo "::warning::No published checksum for ${ASSET_NAME} (version=${VERSION}); computed SHA-256: ${COMPUTED_SHA}"
         fi
 
     - name: Install Orca
