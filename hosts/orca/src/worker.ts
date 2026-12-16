@@ -24,6 +24,7 @@ import {
   NAV_BRIDGE_FILE,
   buildContextPacket,
   readNavSignal,
+  createWslDistroLister,
   parseWorkspaceIdPath,
   resolveGraphFilePath,
   resolveSafeWorkspaceFile,
@@ -31,7 +32,8 @@ import {
   resolveWorkspaceIdFsPath,
   runGraphifySync,
   sanitizeNavPayload,
-  type WorkspaceIdFsProbe
+  type WorkspaceIdFsProbe,
+  type WslDistroEntry
 } from '@graphify-studio/core';
 
 declare module 'orca' {
@@ -101,15 +103,23 @@ interface ListedWorkspace {
 
 interface WslProbeForTests {
   platform?: NodeJS.Platform;
+  /** Used as given. Not cached by the worker. */
   listDistros?: () => string[];
-  distroRoot?: (distro: string) => string;
+  readdir?: (root: string) => Promise<Array<{ name: string; isFile(): boolean }>>;
+  distroRoot?: (distro: string, root: string) => string;
+  timeoutMs?: number;
 }
 
 let wslProbeForTests: WslProbeForTests | null = null;
+/** One lister for the current readdir seam, kept until the next probe change. */
+let wslListerForTests: (() => Promise<WslDistroEntry[]>) | null = null;
 
 /** Test seam for the win32 WSL distro probe. Production leaves this unset. */
 export function __setWslProbeForTests(probe: WslProbeForTests | null): void {
   wslProbeForTests = probe;
+  wslListerForTests = probe?.readdir
+    ? createWslDistroLister({ readdir: probe.readdir, timeoutMs: probe.timeoutMs })
+    : null;
 }
 
 interface WorkspaceListing {
@@ -281,20 +291,36 @@ function isFocusedWorkspace(
   );
 }
 
+async function readProjectList(orca: OrcaWorkerApi): Promise<{
+  failed: boolean;
+  projects: Array<{ id?: string; name: string; path: string; hostId?: string | null }>;
+}> {
+  try {
+    const listed = await orca.host.call('project.list', {});
+    return {
+      failed: false,
+      projects: (listed.projects ?? []) as Array<{ id?: string; name: string; path: string; hostId?: string | null }>
+    };
+  } catch {
+    // A failed project.list leaves the host unknown. It may be SSH, so do not probe WSL.
+    return { failed: true, projects: [] };
+  }
+}
+
 async function listedWorkspaces(
   orca: OrcaWorkerApi,
   contextOverride?: WorkspaceContextShape | null
 ): Promise<WorkspaceListing> {
   const [listed, projectListed, context, relativeGraphPath] = await Promise.all([
     orca.host.call('workspace.list', {}),
-    orca.host.call('project.list', {}).catch(() => ({ projects: [], truncated: false })),
+    readProjectList(orca),
     contextOverride !== undefined
       ? Promise.resolve(contextOverride)
       : orca.host.call('workspace.readContext', {}),
     readGraphPath(orca)
   ]);
   const projectById = new Map<string, { name: string; path: string; hostId: string | null }>();
-  for (const project of projectListed.projects ?? []) {
+  for (const project of projectListed.projects) {
     if (project.id) {
       projectById.set(project.id, { name: project.name, path: project.path, hostId: project.hostId ?? null });
     }
@@ -321,8 +347,8 @@ async function listedWorkspaces(
       };
     });
 
-  if (rows.length === 0 && context?.workspaceId) {
-    const derived = deriveWorkspaceFromId(context, projectById, relativeGraphPath);
+  if (!projectListed.failed && rows.length === 0 && context?.workspaceId) {
+    const derived = await deriveWorkspaceFromId(context, projectById, relativeGraphPath);
     if (derived) {
       return { workspaces: [derived], focused: derived, context };
     }
@@ -339,8 +365,13 @@ function wslProbeOptions(): WorkspaceIdFsProbe {
   if (!wslProbeForTests) return {};
   const probe: WorkspaceIdFsProbe = {};
   if (wslProbeForTests.platform) probe.platform = wslProbeForTests.platform;
-  if (wslProbeForTests.listDistros) probe.listDistros = wslProbeForTests.listDistros;
   if (wslProbeForTests.distroRoot) probe.distroRoot = wslProbeForTests.distroRoot;
+  if (wslProbeForTests.timeoutMs != null) probe.timeoutMs = wslProbeForTests.timeoutMs;
+  if (wslProbeForTests.listDistros) {
+    probe.listDistros = wslProbeForTests.listDistros;
+  } else if (wslListerForTests) {
+    probe.listDistros = wslListerForTests;
+  }
   return probe;
 }
 
@@ -352,18 +383,18 @@ function wslProbeOptions(): WorkspaceIdFsProbe {
  * Non-WSL hostIds and every failure return null so the caller keeps the
  * unlisted-runtime message. The result is read-only.
  */
-function deriveWorkspaceFromId(
+async function deriveWorkspaceFromId(
   context: WorkspaceContextShape,
   projectById: Map<string, { name: string; path: string; hostId: string | null }>,
   relativeGraphPath: string
-): ListedWorkspace | null {
+): Promise<ListedWorkspace | null> {
   const workspaceId = context.workspaceId;
   if (!workspaceId) return null;
   const workspacePath = parseWorkspaceIdPath(workspaceId);
   if (!workspacePath) return null;
   const repoId = workspaceId.slice(0, workspaceId.indexOf('::'));
   const project = projectById.get(repoId);
-  const resolved = resolveWorkspaceIdFsPath(
+  const resolved = await resolveWorkspaceIdFsPath(
     workspaceId,
     project?.hostId ?? null,
     relativeGraphPath,
@@ -461,11 +492,7 @@ async function focusedWorkspace(
 
 function resolveDiskGraphDir(workspace: ListedWorkspace, relativeGraphPath: string): string | null {
   if (workspace.idDerived) {
-    const derived = workspace.resolvedFsPath;
-    if (derived && fs.existsSync(resolveGraphFilePath(derived, relativeGraphPath))) {
-      return derived;
-    }
-    return null;
+    return workspace.resolvedFsPath ?? null;
   }
   const workspaceFs = resolveWorkspaceFsPath(workspace.path, workspace.hostId);
   if (workspaceFs && fs.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) {
@@ -503,8 +530,76 @@ function remember(workspaceId: string, entry: CacheEntry): GraphIndex {
   return entry.index;
 }
 
+async function loadDerivedIndex(workspace: ListedWorkspace, relativeGraphPath: string): Promise<CacheEntry> {
+  const graphDir = workspace.resolvedFsPath ?? null;
+  const graphPath = graphDir ? resolveGraphFilePath(graphDir, relativeGraphPath) : null;
+  if (!graphDir || !graphPath) {
+    return {
+      index: unreachableIndex(workspace),
+      source: 'disk',
+      workspacePath: workspace.path,
+      graphDir,
+      relativeGraphPath
+    };
+  }
+  try {
+    const rawGraphText = await fs.promises.readFile(graphPath, 'utf8');
+    const analysisPath = path.join(path.dirname(graphPath), '.graphify_analysis.json');
+    let rawAnalysisText: string | null = null;
+    try {
+      rawAnalysisText = await fs.promises.readFile(analysisPath, 'utf8');
+    } catch {
+      rawAnalysisText = null;
+    }
+    return {
+      index: GraphIndex.fromRawText(rawGraphText, rawAnalysisText, {
+        workspaceId: workspace.id,
+        workspaceName: workspace.displayLabel,
+        graphPath,
+        headCommit: null
+      }),
+      source: 'disk',
+      workspacePath: workspace.path,
+      graphDir,
+      relativeGraphPath
+    };
+  } catch (error) {
+    return {
+      index: new GraphIndex(null, null, {
+        workspaceId: workspace.id,
+        workspaceName: workspace.displayLabel,
+        graphPath,
+        error: `Unable to read ${relativeGraphPath}: ${error instanceof Error ? error.message : String(error)}`
+      }),
+      source: 'disk',
+      workspacePath: workspace.path,
+      graphDir,
+      relativeGraphPath
+    };
+  }
+}
+
 async function ensureDiskIndex(orca: OrcaWorkerApi, workspace: ListedWorkspace): Promise<GraphIndex> {
   const relativeGraphPath = await readGraphPath(orca);
+  if (workspace.idDerived) {
+    const graphDir = workspace.resolvedFsPath ?? null;
+    if (graphDir) {
+      // fs.watch has no async setup. The exists check is skipped because the
+      // graph file was already confirmed while resolving the id.
+      watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath, true);
+    }
+    const existing = cache.get(workspace.id);
+    if (
+      existing &&
+      existing.source === 'disk' &&
+      existing.workspacePath === workspace.path &&
+      existing.graphDir === graphDir &&
+      existing.relativeGraphPath === relativeGraphPath
+    ) {
+      return existing.index;
+    }
+    return remember(workspace.id, await loadDerivedIndex(workspace, relativeGraphPath));
+  }
   const graphDir = resolveDiskGraphDir(workspace, relativeGraphPath);
   if (graphDir) {
     watchGraphFile(orca, workspace.id, graphDir, relativeGraphPath);
@@ -591,9 +686,10 @@ async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]>
       !workspace.idDerived && workspace.projectPath && workspace.projectPath !== workspace.path
         ? resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId)
         : null;
-    const hasGraph =
+    const listedHasGraph =
       (workspaceFs != null && fs.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) ||
       (projectFs != null && fs.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath)));
+    const hasGraph = workspace.idDerived ? workspace.resolvedFsPath != null : listedHasGraph;
     return {
       id: workspace.id,
       name: workspace.displayLabel,
@@ -718,13 +814,15 @@ function watchGraphFile(
   orca: OrcaWorkerApi,
   workspaceId: string,
   graphDir: string,
-  relativeGraphPath: string
+  relativeGraphPath: string,
+  skipExistsCheck = false
 ): void {
   const target = resolveGraphFilePath(graphDir, relativeGraphPath);
   const dir = path.dirname(target);
   const fileName = path.basename(target);
   if (watchedDirs.has(dir)) return;
-  if (!fs.existsSync(dir)) return;
+  // Derived WSL paths skip this sync stat. fs.watch itself stays synchronous.
+  if (!skipExistsCheck && !fs.existsSync(dir)) return;
   try {
     const watcher = fs.watch(dir, (_event, filename) => {
       if (filename && filename !== fileName && filename !== '.graphify_analysis.json') return;

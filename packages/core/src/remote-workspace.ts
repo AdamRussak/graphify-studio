@@ -84,12 +84,36 @@ function pathIsReachable(workspacePath: string): boolean {
 
 const WSL_LOCALHOST_ROOT = '\\\\wsl.localhost\\';
 const WSL_LEGACY_ROOT = '\\\\wsl$\\';
+const DEFAULT_LISTING_TIMEOUT_MS = 2000;
+const DEFAULT_LISTING_TTL_MS = 30_000;
+
+export interface WslDistroEntry {
+  distro: string;
+  root: string;
+}
+
+export interface WslShareEntry {
+  name: string;
+  isFile(): boolean;
+}
 
 export interface WorkspaceIdFsProbe {
   platform?: NodeJS.Platform;
-  listDistros?: () => string[];
-  distroRoot?: (distro: string) => string;
-  exists?: (fsPath: string) => boolean;
+  listDistros?: () => MaybePromise<Array<string | WslDistroEntry>>;
+  distroRoot?: (distro: string, root: string) => string;
+  exists?: (fsPath: string) => MaybePromise<boolean>;
+  /** Bound for the whole resolve call, including listing and the graph check. */
+  timeoutMs?: number;
+}
+
+type MaybePromise<T> = T | Promise<T>;
+
+export interface WslDistroListerOptions {
+  readdir?: (root: string) => Promise<WslShareEntry[]>;
+  /** Bound for both shares together. Defaults to 2000. */
+  timeoutMs?: number;
+  /** How long a listing, including a timed-out empty one, is reused. */
+  ttlMs?: number;
 }
 
 export interface ResolvedWorkspaceIdFs {
@@ -115,20 +139,37 @@ export function parseWorkspaceIdPath(workspaceId: string): string | null {
 /**
  * Directory the worker can read for a `<repoId>::<posix path>` id on win32.
  *
- * A `runtime:wsl:<distro>` hostId selects that distro. With no hostId, the
- * path is accepted only when exactly one distro has `relativeGraphPath`.
- * SSH, local, and any other hostId return null. Off win32 this always
- * returns null.
+ * A `runtime:wsl:<distro>` hostId selects that distro and does not list
+ * shares. Its path uses the same root builder as a listed distro, with
+ * `\\wsl.localhost\` as the share root (a plain distro name means that
+ * share). With no hostId, the path is accepted only when exactly one distro
+ * has `relativeGraphPath`. SSH, local, and any other hostId return null.
+ * Off win32 this always returns null.
  *
- * The default distro listing reads `\\wsl.localhost\` and falls back to
- * `\\wsl$\`. Any error, including both shares missing, yields `[]`.
+ * `timeoutMs` bounds the whole call, including the listing and every graph
+ * exists check. A check that never settles makes the result null, because
+ * uniqueness is then unknown.
  */
 export function resolveWorkspaceIdFsPath(
   workspaceId: string,
   hostId: string | null,
   relativeGraphPath: string,
   probe?: WorkspaceIdFsProbe
-): ResolvedWorkspaceIdFs | null {
+): Promise<ResolvedWorkspaceIdFs | null> {
+  const timeoutMs = probe?.timeoutMs ?? DEFAULT_LISTING_TIMEOUT_MS;
+  return withTimeout(
+    resolveWorkspaceIdFsPathInner(workspaceId, hostId, relativeGraphPath, probe),
+    timeoutMs,
+    null
+  );
+}
+
+async function resolveWorkspaceIdFsPathInner(
+  workspaceId: string,
+  hostId: string | null,
+  relativeGraphPath: string,
+  probe?: WorkspaceIdFsProbe
+): Promise<ResolvedWorkspaceIdFs | null> {
   const workspacePath = parseWorkspaceIdPath(workspaceId);
   if (!workspacePath) return null;
   const platform = probe?.platform ?? process.platform;
@@ -141,19 +182,63 @@ export function resolveWorkspaceIdFsPath(
   const exists = probe?.exists ?? defaultExists;
   const distroRoot = probe?.distroRoot;
   if (host.kind === 'wsl') {
-    return acceptDistro(host.distro, workspacePath, relativeGraphPath, distroRoot, exists);
+    return acceptDistro(host.distro, WSL_LOCALHOST_ROOT, workspacePath, relativeGraphPath, distroRoot, exists);
   }
 
-  const distros = readDistroNames(probe?.listDistros ?? listDefaultWslDistros);
+  const listed = await readDistroEntries(probe?.listDistros ?? sharedWslDistroLister());
+  const checks = await Promise.all(
+    listed.map((entry) =>
+      acceptDistro(entry.distro, entry.root, workspacePath, relativeGraphPath, distroRoot, exists)
+    )
+  );
   let match: ResolvedWorkspaceIdFs | null = null;
-  for (const distro of distros) {
-    const candidate = acceptDistro(distro, workspacePath, relativeGraphPath, distroRoot, exists);
+  for (const candidate of checks) {
     if (!candidate) continue;
     if (match) return null;
     match = candidate;
   }
   return match;
 }
+
+/**
+ * Lists WSL distros under `\\wsl.localhost\`, then `\\wsl$\` when that share
+ * cannot be read. Never rejects: errors and timeouts yield `[]`. The returned
+ * function caches every result, including a timed-out empty list, for `ttlMs`
+ * and shares one listing that is already in flight.
+ *
+ * The default readdir is `fs.promises.readdir`. A real Windows share is not
+ * exercised in this repo's tests.
+ */
+export function createWslDistroLister(
+  options?: WslDistroListerOptions
+): () => Promise<WslDistroEntry[]> {
+  const readdir = options?.readdir ?? defaultReaddir;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_LISTING_TIMEOUT_MS;
+  const ttlMs = options?.ttlMs ?? DEFAULT_LISTING_TTL_MS;
+  let cached: { at: number; value: WslDistroEntry[] } | null = null;
+  let inflight: Promise<WslDistroEntry[]> | null = null;
+
+  return function listWslDistros(): Promise<WslDistroEntry[]> {
+    if (cached && Date.now() - cached.at < ttlMs) return Promise.resolve(cached.value);
+    if (inflight) return inflight;
+    inflight = withTimeout(readShares(readdir), timeoutMs, [] as WslDistroEntry[])
+      .then((value) => {
+        cached = { at: Date.now(), value };
+        return value;
+      })
+      .finally(() => {
+        inflight = null;
+      });
+    return inflight;
+  };
+}
+
+function sharedWslDistroLister(): () => Promise<WslDistroEntry[]> {
+  sharedLister ??= createWslDistroLister();
+  return sharedLister;
+}
+
+let sharedLister: (() => Promise<WslDistroEntry[]>) | null = null;
 
 function isSafePosixAbsolute(workspacePath: string): boolean {
   if (!workspacePath.startsWith('/') || workspacePath.startsWith('//')) return false;
@@ -194,28 +279,31 @@ function classifyWorkspaceHost(hostId: string | null): HostClass {
   return { kind: 'wsl', distro };
 }
 
-function acceptDistro(
+async function acceptDistro(
   distro: string,
+  shareRoot: string,
   workspacePath: string,
   relativeGraphPath: string,
-  distroRoot: ((distro: string) => string) | undefined,
-  exists: (fsPath: string) => boolean
-): ResolvedWorkspaceIdFs | null {
+  distroRoot: ((distro: string, root: string) => string) | undefined,
+  exists: (fsPath: string) => MaybePromise<boolean>
+): Promise<ResolvedWorkspaceIdFs | null> {
   if (!isSafeDistroName(distro)) return null;
-  const fsPath = workspaceDirectory(distro, workspacePath, distroRoot);
+  const fsPath = workspaceDirectory(distro, shareRoot, workspacePath, distroRoot);
   const graphPath = graphFilePath(fsPath, relativeGraphPath, distroRoot != null);
-  if (!callExists(exists, graphPath)) return null;
+  if (!(await callExists(exists, graphPath))) return null;
   return { workspacePath, fsPath, distro };
 }
 
 function workspaceDirectory(
   distro: string,
+  shareRoot: string,
   workspacePath: string,
-  distroRoot: ((distro: string) => string) | undefined
+  distroRoot: ((distro: string, root: string) => string) | undefined
 ): string {
   const segments = workspacePath.split('/').filter((segment) => segment.length > 0);
-  if (distroRoot) return path.join(distroRoot(distro), ...segments);
-  return `${WSL_LOCALHOST_ROOT}${distro}\\${segments.join('\\')}`;
+  const base = distroRoot ? distroRoot(distro, shareRoot) : `${shareRoot}${distro}`;
+  if (distroRoot) return path.join(base, ...segments);
+  return `${base}\\${segments.join('\\')}`;
 }
 
 function graphFilePath(fsPath: string, relativeGraphPath: string, customRoot: boolean): string {
@@ -224,53 +312,97 @@ function graphFilePath(fsPath: string, relativeGraphPath: string, customRoot: bo
   return `${fsPath}\\${segments.join('\\')}`;
 }
 
-function callExists(exists: (fsPath: string) => boolean, fsPath: string): boolean {
+async function callExists(exists: (fsPath: string) => MaybePromise<boolean>, fsPath: string): Promise<boolean> {
   try {
-    return exists(fsPath);
+    return await exists(fsPath);
   } catch {
     return false;
   }
 }
 
-function defaultExists(fsPath: string): boolean {
+async function defaultExists(fsPath: string): Promise<boolean> {
   try {
-    return fs.existsSync(fsPath);
+    await fs.promises.access(fsPath);
+    return true;
   } catch {
     return false;
   }
 }
 
-function readDistroNames(listDistros: () => string[]): string[] {
+async function readDistroEntries(
+  listDistros: () => MaybePromise<Array<string | WslDistroEntry>>
+): Promise<WslDistroEntry[]> {
   try {
-    const listed = listDistros();
+    const listed = await listDistros();
     if (!Array.isArray(listed)) return [];
-    return listed.filter((name): name is string => typeof name === 'string' && name.length > 0);
+    const entries: WslDistroEntry[] = [];
+    for (const item of listed) {
+      const entry = normalizeDistroEntry(item);
+      if (entry) entries.push(entry);
+    }
+    return entries;
   } catch {
     return [];
   }
 }
 
-/**
- * Directory names under `\\wsl.localhost\`, or under `\\wsl$\` when that
- * share cannot be read. Errors from either share become an empty list.
- * Not exercised on a real Windows host in this repo's CI.
- */
-function listDefaultWslDistros(): string[] {
-  return readShareDirectories(WSL_LOCALHOST_ROOT) ?? readShareDirectories(WSL_LEGACY_ROOT) ?? [];
+function normalizeDistroEntry(item: string | WslDistroEntry): WslDistroEntry | null {
+  if (typeof item === 'string') {
+    return isSafeDistroName(item) ? { distro: item, root: WSL_LOCALHOST_ROOT } : null;
+  }
+  if (!item || typeof item.distro !== 'string' || typeof item.root !== 'string') return null;
+  if (!isSafeDistroName(item.distro)) return null;
+  return { distro: item.distro, root: item.root };
 }
 
-function readShareDirectories(root: string): string[] | null {
+async function defaultReaddir(root: string): Promise<WslShareEntry[]> {
+  const entries = await fs.promises.readdir(root, { withFileTypes: true });
+  return entries;
+}
+
+async function readShares(
+  readdir: (root: string) => Promise<WslShareEntry[]>
+): Promise<WslDistroEntry[]> {
+  const primary = await readShare(readdir, WSL_LOCALHOST_ROOT);
+  if (primary !== null) return primary;
+  const legacy = await readShare(readdir, WSL_LEGACY_ROOT);
+  return legacy ?? [];
+}
+
+/** A share that can be read, including an empty one, or null when it failed. */
+async function readShare(
+  readdir: (root: string) => Promise<WslShareEntry[]>,
+  root: string
+): Promise<WslDistroEntry[] | null> {
   try {
-    const entries = fs.readdirSync(root, { withFileTypes: true });
-    const names: string[] = [];
+    const entries = await readdir(root);
+    if (!Array.isArray(entries)) return null;
+    const listed: WslDistroEntry[] = [];
     for (const entry of entries) {
+      if (!entry || typeof entry.name !== 'string') continue;
       if (typeof entry.isFile === 'function' && entry.isFile()) continue;
-      const name = entry.name;
-      if (!isSafeDistroName(name)) continue;
-      names.push(name);
+      if (!isSafeDistroName(entry.name)) continue;
+      listed.push({ distro: entry.name, root });
     }
-    return names;
+    return listed;
   } catch {
     return null;
   }
+}
+
+function withTimeout<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: T) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(fallback), ms);
+    work.then(
+      (value) => finish(value),
+      () => finish(fallback)
+    );
+  });
 }
