@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assert, mockHost, mountWorker, test } from 'orca/testing';
 // The plugin test loader rejects bare specifiers other than "orca", so mount the esbuild bundle.
-import { handleMcpRequest } from '../dist/mcp.mjs';
+import { SERVER_INFO, handleMcpRequest } from '../dist/mcp.mjs';
 import * as worker from '../dist/worker.mjs';
 
 const SAMPLE_GRAPH = {
@@ -647,4 +647,21 @@ test('graphify studio MCP server lists tools and resolves focus plus context', a
     fs.rmSync(navFile, { force: true });
     fs.rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test('SERVER_INFO.version equals the package version', async () => {
+  const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
+  const manifestPath = fileURLToPath(new URL('../../../orca-plugin.json', import.meta.url));
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version: string };
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { version: string };
+  assert.equal(pkg.version, manifest.version);
+  assert.equal(SERVER_INFO.version, pkg.version);
+  const initialized = await handleMcpRequest({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '0' } }
+  });
+  const serverInfo = (initialized?.result as { serverInfo?: { version?: string } } | undefined)?.serverInfo;
+  assert.equal(serverInfo?.version, SERVER_INFO.version);
 });

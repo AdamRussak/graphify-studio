@@ -1,3 +1,4 @@
+export const SERVER_INFO: { readonly name: string; readonly version: string };
 export interface McpJsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
