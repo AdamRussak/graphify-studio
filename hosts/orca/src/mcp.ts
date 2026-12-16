@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { PLUGIN_VERSION } from 'plugin-version';
 import {
   GraphIndex,
   buildContextPacket,
@@ -15,7 +16,7 @@ import type {
 } from '@graphify-studio/protocol';
 
 const PROTOCOL_VERSION = '2024-11-05';
-const SERVER_INFO = { name: 'graphify-studio', version: '0.1.0' };
+export const SERVER_INFO = { name: 'graphify-studio', version: PLUGIN_VERSION };
 const CONTEXT_KINDS = new Set<ContextPacketKind>([
   'node',
   'subgraph',

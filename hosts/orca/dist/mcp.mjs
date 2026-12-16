@@ -2011,6 +2011,9 @@ var require_graphology_shortest_path = __commonJS({
 import path4 from "node:path";
 import { pathToFileURL } from "node:url";
 
+// plugin-version:plugin-version
+var PLUGIN_VERSION = "0.1.3";
+
 // ../../packages/core/dist/loader.js
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -7916,7 +7919,7 @@ function readNavSignal(filePath = NAV_BRIDGE_FILE) {
 
 // src/mcp.ts
 var PROTOCOL_VERSION = "2024-11-05";
-var SERVER_INFO = { name: "graphify-studio", version: "0.1.0" };
+var SERVER_INFO = { name: "graphify-studio", version: PLUGIN_VERSION };
 var CONTEXT_KINDS = /* @__PURE__ */ new Set([
   "node",
   "subgraph",
@@ -8279,6 +8282,7 @@ if (runningAsCli()) {
   startMcpStdio();
 }
 export {
+  SERVER_INFO,
   handleMcpRequest
 };
 //# sourceMappingURL=mcp.mjs.map

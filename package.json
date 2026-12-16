@@ -1,6 +1,6 @@
 {
   "name": "graphify-studio",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "Dual-target interactive visualizer for Graphify code knowledge graphs (Orca plugin + VS Code extension).",
   "workspaces": [
