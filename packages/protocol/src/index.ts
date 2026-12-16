@@ -3,6 +3,7 @@ export interface RawGraphNode {
   label: string;
   norm_label?: string;
   community?: string | number;
+  community_name?: string;
   file_type?: string;
   source_file?: string;
   source_location?: string;
