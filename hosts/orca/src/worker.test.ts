@@ -665,3 +665,133 @@ test('SERVER_INFO.version equals the package version', async () => {
   const serverInfo = (initialized?.result as { serverInfo?: { version?: string } } | undefined)?.serverInfo;
   assert.equal(serverInfo?.version, SERVER_INFO.version);
 });
+
+// Issue #3: workspaces that run in a WSL (or SSH) runtime.
+
+test('issue #3: a focused WSL workspace that workspace.list does not return gets a runtime message, not "No workspace is open"', async () => {
+  // On a Windows host whose workspaces all live in the `Debian (WSL)` runtime, Orca's worker
+  // `workspace.list` comes back empty while `workspace.readContext` still names the focused one.
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own'],
+    settings: { graphPath: 'graphify-out/graph.json', defaultLens: 'map' },
+    results: {
+      'workspace.readContext': () => ({
+        workspaceId: 'wsl-ws',
+        branch: 'main',
+        displayName: 'repo',
+        terminals: []
+      }),
+      'workspace.list': () => ({ workspaces: [], truncated: false }),
+      'project.list': () => ({ projects: [], truncated: false }),
+      'statusBar.update': () => ({ ok: true })
+    }
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, false);
+    assert.notEqual(summary.error, 'No workspace is open');
+    assert.match(summary.error ?? '', /runtime|WSL|SSH/i);
+
+    const sync = await mounted.request('graph.sync', { mode: 'update' });
+    assert.equal(sync.ok, false);
+    assert.notEqual(sync.error, 'No workspace is open to scan.');
+    assert.match(sync.error ?? '', /runtime|WSL|SSH/i);
+  } finally {
+    await mounted.deactivate();
+  }
+});
+
+test('issue #3: an SSH workspace row reports that its graph is out of the worker\'s reach instead of "run graphify extract"', async () => {
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own'],
+    settings: { graphPath: 'graphify-out/graph.json', defaultLens: 'map' },
+    results: {
+      'workspace.readContext': () => ({
+        workspaceId: 'ssh-ws',
+        branch: 'main',
+        displayName: 'repo',
+        terminals: []
+      }),
+      'workspace.list': () => ({
+        workspaces: [
+          {
+            id: 'ssh-ws',
+            kind: 'worktree',
+            name: 'repo',
+            path: '/home/u/repo',
+            branch: 'main',
+            hostId: 'ssh:devbox'
+          }
+        ],
+        truncated: false
+      }),
+      'project.list': () => ({ projects: [], truncated: false }),
+      'statusBar.update': () => ({ ok: true })
+    }
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    const workspaces = await mounted.request('workspaces.list', {});
+    assert.equal(workspaces.length, 1);
+    assert.equal(workspaces[0]?.id, 'ssh-ws');
+    assert.equal(workspaces[0]?.hasGraph, false);
+
+    const summary = await mounted.request('graph.summary', { workspaceId: 'ssh-ws' });
+    assert.equal(summary.loaded, false);
+    assert.match(summary.error ?? '', /SSH|remote|runtime/i);
+
+    const sync = await mounted.request('graph.sync', { workspaceId: 'ssh-ws', mode: 'update' });
+    assert.equal(sync.ok, false);
+    assert.match(sync.error ?? '', /SSH|remote|runtime/i);
+  } finally {
+    await mounted.deactivate();
+  }
+});
+
+test('issue #3: a WSL runtime workspace whose path the worker can reach loads graphify-out/graph.json', async () => {
+  // Guard: when Orca hands the worker a path it can already read (as a UNC path would be on a
+  // Windows host), the runtime hostId must not stop the plugin from loading the graph.
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-orca-wsl-'));
+  fs.mkdirSync(path.join(temp, 'graphify-out'), { recursive: true });
+  fs.writeFileSync(path.join(temp, 'graphify-out', 'graph.json'), JSON.stringify(SAMPLE_GRAPH), 'utf8');
+  const host = mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own'],
+    settings: { graphPath: 'graphify-out/graph.json', defaultLens: 'map' },
+    results: {
+      'workspace.readContext': () => ({
+        workspaceId: 'wsl-ws',
+        branch: 'main',
+        displayName: 'repo',
+        terminals: []
+      }),
+      'workspace.list': () => ({
+        workspaces: [
+          {
+            id: 'wsl-ws',
+            kind: 'worktree',
+            name: 'repo',
+            path: temp,
+            branch: 'main',
+            hostId: 'runtime:wsl%3Adebian'
+          }
+        ],
+        truncated: false
+      }),
+      'project.list': () => ({ projects: [], truncated: false }),
+      'statusBar.update': () => ({ ok: true })
+    }
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    const workspaces = await mounted.request('workspaces.list', {});
+    assert.equal(workspaces[0]?.hasGraph, true);
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, true);
+    assert.equal(summary.workspaceId, 'wsl-ws');
+    assert.equal(summary.stats.nodes, 3);
+  } finally {
+    await mounted.deactivate();
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
