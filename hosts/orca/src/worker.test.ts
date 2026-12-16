@@ -795,3 +795,275 @@ test('issue #3: a WSL runtime workspace whose path the worker can reach loads gr
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+// Issue #3 follow-up: recover a WSL workspace's path from its `<repoId>::<path>` id.
+//
+// `workspace.readContext` carries no hostId or path, only `workspaceId`. On Orca 1.4.287+ a WSL
+// workspace's id is `<repoId>::<absolute POSIX path>`. When `workspace.list` is empty, the worker
+// derives the path from the id, maps it into `\\wsl.localhost\<distro>` on win32 and loads the graph
+// read-only. The distro comes from a `project.list` row whose id is the repoId (its hostId), or from
+// probing the distros when exactly one of them has the graph file.
+//
+// The tests run on any OS, so the worker must export a test seam that replaces the platform, the
+// distro listing and the distro root (default `\\wsl.localhost\<distro>`):
+//
+//   __setWslProbeForTests(probe: {
+//     platform?: NodeJS.Platform; listDistros?: () => string[]; distroRoot?: (distro: string) => string
+//   } | null): void
+
+type WslProbe = {
+  platform?: NodeJS.Platform;
+  listDistros?: () => string[];
+  distroRoot?: (distro: string) => string;
+};
+
+function setWslProbe(probe: WslProbe | null): void {
+  const fn = (worker as Record<string, unknown>).__setWslProbeForTests;
+  assert.equal(typeof fn, 'function', 'worker must export __setWslProbeForTests(probe | null)');
+  (fn as (probe: WslProbe | null) => void)(probe);
+}
+
+const DERIVED_REPO_ID = '6f1c2a9e-1111-4c1b-9b7a-2f0d5e3c4a10';
+const DERIVED_PATH = '/home/nagel/Projects_WSL/repo';
+const DERIVED_ID = `${DERIVED_REPO_ID}::${DERIVED_PATH}`;
+const ONE_NODE_GRAPH = {
+  directed: true,
+  graph: { schema_version: '1', graphify_version: '0.1.0' },
+  nodes: [{ id: 'only', label: 'only', community: 'core', file_type: 'code', source_file: 'src/only.ts' }],
+  links: []
+};
+
+/** A fake `\\wsl.localhost` root: `<root>/<distro>/<posix path>/graphify-out/graph.json`. */
+function fakeWslRoot(distros: Record<string, object | null>): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-orca-wslroot-'));
+  for (const [distro, graph] of Object.entries(distros)) {
+    const workspaceDir = path.join(root, distro, ...DERIVED_PATH.split('/').filter(Boolean));
+    fs.mkdirSync(workspaceDir, { recursive: true });
+    if (graph) {
+      fs.mkdirSync(path.join(workspaceDir, 'graphify-out'), { recursive: true });
+      fs.writeFileSync(path.join(workspaceDir, 'graphify-out', 'graph.json'), JSON.stringify(graph), 'utf8');
+    }
+  }
+  return root;
+}
+
+function derivedHost(options: {
+  workspaceId?: string;
+  workspaces?: unknown[];
+  projects?: unknown[];
+}) {
+  return mockHost({
+    capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own'],
+    settings: { graphPath: 'graphify-out/graph.json', defaultLens: 'map' },
+    results: {
+      'workspace.readContext': () => ({
+        workspaceId: options.workspaceId ?? DERIVED_ID,
+        branch: 'main',
+        displayName: 'repo',
+        terminals: []
+      }),
+      'workspace.list': () => ({ workspaces: options.workspaces ?? [], truncated: false }),
+      'project.list': () => ({ projects: options.projects ?? [], truncated: false }),
+      'statusBar.update': () => ({ ok: true })
+    }
+  });
+}
+
+async function expectRuntimeMessage(mounted: Awaited<ReturnType<typeof mountWorker>>): Promise<void> {
+  const summary = await mounted.request('graph.summary', {});
+  assert.equal(summary.loaded, false);
+  assert.equal(
+    summary.error,
+    'The focused workspace is open in a remote runtime (WSL or SSH) that this worker cannot reach.'
+  );
+}
+
+test('issue #3 id fallback: win32 + distro named by the project hostId loads the graph from \\\\wsl.localhost', async () => {
+  const root = fakeWslRoot({ debian: SAMPLE_GRAPH, ubuntu: ONE_NODE_GRAPH });
+  setWslProbe({
+    platform: 'win32',
+    listDistros: () => ['debian', 'ubuntu'],
+    distroRoot: (distro) => path.join(root, distro)
+  });
+  const host = derivedHost({
+    projects: [{ id: DERIVED_REPO_ID, name: 'repo', kind: 'git', hostId: 'runtime:wsl%3Adebian', path: DERIVED_PATH }]
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, true, summary.error ?? 'expected the derived graph to load');
+    assert.equal(summary.workspaceId, DERIVED_ID);
+    // The hostId names debian, so ubuntu's one-node graph must not win.
+    assert.equal(summary.stats.nodes, 3);
+
+    const byId = await mounted.request('graph.summary', { workspaceId: DERIVED_ID });
+    assert.equal(byId.loaded, true);
+    assert.equal(byId.stats.nodes, 3);
+
+    const search = await mounted.request('graph.search', { workspaceId: DERIVED_ID, query: 'alpha' });
+    assert.ok(search.hits.some((hit) => hit.id === 'alpha'));
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: win32 + unknown distro loads the graph when exactly one distro has it', async () => {
+  const root = fakeWslRoot({ Debian: SAMPLE_GRAPH, Ubuntu: null });
+  setWslProbe({
+    platform: 'win32',
+    listDistros: () => ['Debian', 'Ubuntu'],
+    distroRoot: (distro) => path.join(root, distro)
+  });
+  const mounted = await mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] });
+  try {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, true, summary.error ?? 'expected the derived graph to load');
+    assert.equal(summary.workspaceId, DERIVED_ID);
+    assert.equal(summary.stats.nodes, 3);
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: keeps the runtime message when no distro is known or listable', async () => {
+  const root = fakeWslRoot({ debian: SAMPLE_GRAPH });
+  setWslProbe({ platform: 'win32', listDistros: () => [], distroRoot: (distro) => path.join(root, distro) });
+  const mounted = await mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] });
+  try {
+    await expectRuntimeMessage(mounted);
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: keeps the runtime message when the derived path is unreachable or ambiguous', async () => {
+  const missing = fakeWslRoot({ debian: null });
+  const ambiguous = fakeWslRoot({ Debian: SAMPLE_GRAPH, Ubuntu: ONE_NODE_GRAPH });
+  try {
+    for (const [root, distros] of [
+      [missing, ['debian']],
+      [ambiguous, ['Debian', 'Ubuntu']]
+    ] as const) {
+      setWslProbe({ platform: 'win32', listDistros: () => [...distros], distroRoot: (distro) => path.join(root, distro) });
+      const mounted = await mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] });
+      try {
+        await expectRuntimeMessage(mounted);
+      } finally {
+        await mounted.deactivate();
+      }
+    }
+  } finally {
+    setWslProbe(null);
+    fs.rmSync(missing, { recursive: true, force: true });
+    fs.rmSync(ambiguous, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: keeps the runtime message for ids it cannot parse and off win32', async () => {
+  const root = fakeWslRoot({ debian: SAMPLE_GRAPH });
+  try {
+    for (const workspaceId of ['wsl-ws', `${DERIVED_REPO_ID}::C:\\code\\repo`, `${DERIVED_REPO_ID}::home/nagel/repo`]) {
+      setWslProbe({ platform: 'win32', listDistros: () => ['debian'], distroRoot: (distro) => path.join(root, distro) });
+      const mounted = await mountWorker(worker, { host: derivedHost({ workspaceId }), events: ['workspace.changed'] });
+      try {
+        await expectRuntimeMessage(mounted);
+      } finally {
+        await mounted.deactivate();
+      }
+    }
+    setWslProbe({ platform: 'linux', listDistros: () => ['debian'], distroRoot: (distro) => path.join(root, distro) });
+    const mounted = await mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] });
+    try {
+      await expectRuntimeMessage(mounted);
+    } finally {
+      await mounted.deactivate();
+    }
+  } finally {
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: never used for an SSH project, even when a distro has the same path', async () => {
+  const root = fakeWslRoot({ debian: SAMPLE_GRAPH });
+  setWslProbe({ platform: 'win32', listDistros: () => ['debian'], distroRoot: (distro) => path.join(root, distro) });
+  const host = derivedHost({
+    projects: [{ id: DERIVED_REPO_ID, name: 'repo', kind: 'git', hostId: 'ssh:devbox', path: DERIVED_PATH }]
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, false);
+    assert.match(summary.error ?? '', /SSH|remote|runtime/i);
+    const sync = await mounted.request('graph.sync', { mode: 'update' });
+    assert.equal(sync.ok, false);
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: a listed local workspace with a `::` id still loads from its listed path', async () => {
+  const root = fakeWslRoot({ debian: ONE_NODE_GRAPH });
+  const local = fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-orca-local-'));
+  fs.mkdirSync(path.join(local, 'graphify-out'), { recursive: true });
+  fs.writeFileSync(path.join(local, 'graphify-out', 'graph.json'), JSON.stringify(SAMPLE_GRAPH), 'utf8');
+  setWslProbe({ platform: 'win32', listDistros: () => ['debian'], distroRoot: (distro) => path.join(root, distro) });
+  const host = derivedHost({
+    workspaces: [{ id: DERIVED_ID, kind: 'worktree', name: 'repo', path: local, branch: 'main', hostId: 'local' }]
+  });
+  const mounted = await mountWorker(worker, { host, events: ['workspace.changed'] });
+  try {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.loaded, true);
+    assert.equal(summary.workspaceId, DERIVED_ID);
+    assert.equal(summary.stats.nodes, 3, 'must read the listed path, not the id-derived one');
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(local, { recursive: true, force: true });
+  }
+});
+
+test('issue #3 id fallback: graph.sync never runs graphify against the derived path', async () => {
+  const root = fakeWslRoot({ debian: SAMPLE_GRAPH });
+  // A fake graphify on PATH that leaves a marker if it is ever spawned.
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-orca-bin-'));
+  const marker = path.join(bin, 'ran');
+  const script = path.join(bin, process.platform === 'win32' ? 'graphify.cmd' : 'graphify');
+  fs.writeFileSync(
+    script,
+    process.platform === 'win32' ? `@echo off\r\necho ran> "${marker}"\r\n` : `#!/bin/sh\necho ran > "${marker}"\n`,
+    'utf8'
+  );
+  fs.chmodSync(script, 0o755);
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
+  setWslProbe({ platform: 'win32', listDistros: () => ['debian'], distroRoot: (distro) => path.join(root, distro) });
+  const mounted = await mountWorker(worker, { host: derivedHost({}), events: ['workspace.changed'] });
+  try {
+    const loaded = await mounted.request('graph.summary', {});
+    assert.equal(loaded.loaded, true, loaded.error ?? 'precondition: the derived graph loads');
+
+    for (const input of [{ mode: 'update' as const }, { mode: 'extract' as const }, { workspaceId: DERIVED_ID, mode: 'update' as const }]) {
+      const sync = await mounted.request('graph.sync', input);
+      assert.equal(sync.ok, false);
+      assert.match(sync.error ?? '', /WSL|runtime/i);
+    }
+    assert.equal(fs.existsSync(marker), false, 'graphify must not be spawned for an id-derived path');
+  } finally {
+    await mounted.deactivate();
+    setWslProbe(null);
+    process.env.PATH = previousPath;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(bin, { recursive: true, force: true });
+  }
+});
