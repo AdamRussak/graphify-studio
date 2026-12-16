@@ -271,6 +271,7 @@ export class GraphIndex {
   private readonly nodesByFile = new Map<string, IndexedNode[]>();
   private readonly nodesByCommunity = new Map<string, IndexedNode[]>();
   private readonly communityLabels = new Map<string, string>();
+  private readonly graphifyCommunityNames = new Map<string, string>();
   private readonly communityColors = new Map<string, string>();
 
   private readonly rawAnalysisRef: RawAnalysisJson | null;
@@ -375,6 +376,13 @@ export class GraphIndex {
       if (this.nodesById.has(rn.id)) continue;
       const community = rn.community !== undefined && rn.community !== null ? String(rn.community) : 'unassigned';
       const sourceFile = rn.source_file ? normalizePath(rn.source_file) : undefined;
+      if (
+        typeof rn.community_name === 'string' &&
+        rn.community_name.trim() &&
+        !this.graphifyCommunityNames.has(community)
+      ) {
+        this.graphifyCommunityNames.set(community, rn.community_name.trim());
+      }
       const indexed: IndexedNode = {
         id: rn.id,
         label: rn.label || rn.id,
@@ -497,6 +505,8 @@ export class GraphIndex {
     members: IndexedNode[],
     _rawAnalysis: RawAnalysisJson | null
   ): string {
+    const graphifyName = this.graphifyCommunityNames.get(cid);
+    if (graphifyName && !/^Community \d+$/.test(graphifyName)) return graphifyName;
     if (members.length === 0) return `Community ${cid}`;
     // Find dominant common folder/file prefix among non-external members
     const dirCounts = new Map<string, number>();
