@@ -166,7 +166,7 @@ jobs:
           EXISTING_NUMBER="$(gh issue list \
             --repo "$GH_REPO" \
             --state open \
-            --author 'app/github-actions' \
+            --author 'github-actions[bot]' \
             --limit 100 \
             --json number,title \
             | jq -r --arg title "$TITLE" '[.[] | select(.title == $title) | .number] | min // empty')"
