@@ -8339,6 +8339,7 @@ var debounceTimers = /* @__PURE__ */ new Map();
 var generation = 0;
 var activeOrca = null;
 var lastFocusedWorkspaceId = null;
+var lastFocusUnlisted = false;
 var lastNavTs = 0;
 function toJsonSafe(value) {
   if (value === null || value === void 0) return value;
@@ -8427,6 +8428,7 @@ function cleanup() {
   generation += 1;
   activeOrca = null;
   lastFocusedWorkspaceId = null;
+  lastFocusUnlisted = false;
   for (const timer of debounceTimers.values()) clearTimeout(timer);
   debounceTimers.clear();
   for (const watcher of watchers) {
@@ -8883,6 +8885,7 @@ async function reloadFocused(orca) {
     return null;
   }
   lastFocusedWorkspaceId = workspace.id;
+  lastFocusUnlisted = false;
   return reloadWorkspace(orca, workspace.id);
 }
 async function syncGraph(orca, input) {
@@ -9008,10 +9011,11 @@ async function syncFocusedWorkspace(orca, token, contextOverride, forcePublish =
       }
       return;
     }
-    if (!forcePublish && lastFocusedWorkspaceId === workspace.id) {
+    if (!forcePublish && lastFocusedWorkspaceId === workspace.id && !lastFocusUnlisted) {
       return;
     }
     lastFocusedWorkspaceId = workspace.id;
+    lastFocusUnlisted = false;
     const index = await ensureDiskIndex(orca, workspace);
     if (token !== generation) return;
     const summary = index.getSummary();
@@ -9031,6 +9035,7 @@ function publish(orca, summary) {
 function followUnlistedFocus(orca, contextId, forcePublish) {
   if (!forcePublish && lastFocusedWorkspaceId === contextId) return false;
   lastFocusedWorkspaceId = contextId;
+  lastFocusUnlisted = true;
   orca.panels.post("graph.updated", { type: "graph.updated", workspaceId: contextId });
   return true;
 }

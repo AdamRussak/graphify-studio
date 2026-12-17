@@ -147,6 +147,8 @@ const debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let generation = 0;
 let activeOrca: OrcaWorkerApi | null = null;
 let lastFocusedWorkspaceId: string | null = null;
+/** True when `lastFocusedWorkspaceId` was stored for a focus workspace.list did not return. */
+let lastFocusUnlisted = false;
 let lastNavTs = 0;
 
 function toJsonSafe<T>(value: T): T {
@@ -245,6 +247,7 @@ function cleanup(): void {
   generation += 1;
   activeOrca = null;
   lastFocusedWorkspaceId = null;
+  lastFocusUnlisted = false;
   for (const timer of debounceTimers.values()) clearTimeout(timer);
   debounceTimers.clear();
   for (const watcher of watchers) {
@@ -838,6 +841,7 @@ async function reloadFocused(orca: OrcaWorkerApi): Promise<GraphSummary | null> 
     return null;
   }
   lastFocusedWorkspaceId = workspace.id;
+  lastFocusUnlisted = false;
   return reloadWorkspace(orca, workspace.id);
 }
 
@@ -991,10 +995,11 @@ async function syncFocusedWorkspace(
       }
       return;
     }
-    if (!forcePublish && lastFocusedWorkspaceId === workspace.id) {
+    if (!forcePublish && lastFocusedWorkspaceId === workspace.id && !lastFocusUnlisted) {
       return;
     }
     lastFocusedWorkspaceId = workspace.id;
+    lastFocusUnlisted = false;
     const index = await ensureDiskIndex(orca, workspace);
     if (token !== generation) return;
     const summary = index.getSummary();
@@ -1021,6 +1026,7 @@ function publish(orca: OrcaWorkerApi, summary: GraphSummary): void {
 function followUnlistedFocus(orca: OrcaWorkerApi, contextId: string, forcePublish: boolean): boolean {
   if (!forcePublish && lastFocusedWorkspaceId === contextId) return false;
   lastFocusedWorkspaceId = contextId;
+  lastFocusUnlisted = true;
   orca.panels.post('graph.updated', { type: 'graph.updated', workspaceId: contextId });
   return true;
 }
