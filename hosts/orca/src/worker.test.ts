@@ -1139,6 +1139,43 @@ test('S7m: graph.sync with the "none" sentinel scans the workspace opened since'
   });
 });
 
+// No id means the focused workspace. When workspace.list does not return that one, another listed
+// workspace must not stand in for it: graph.sync would even run graphify in the wrong repository.
+for (const [label, input] of [
+  ['without a workspaceId', {}],
+  ['with the "none" sentinel', { workspaceId: 'none' }]
+] as const) {
+  test(`S7m: a request ${label} never uses another listed workspace when the focused one is unlisted`, async () => {
+    const scenario = buildScenario('S7m', { focusedId: 'wsl-ws' });
+    await runScenario(scenario, async (mounted) => {
+      const summary = await mounted.request('graph.summary', input);
+      const reload = await mounted.request('graph.reload', input);
+      const sync = await mounted.request('graph.sync', { ...input, mode: 'update' });
+      const refused = { name: FOCUSED_NAME, loaded: false, nodes: 0, error: FOCUSED_RUNTIME_MESSAGE };
+      assert.deepEqual(
+        {
+          summary: {
+            name: summary.workspaceName,
+            loaded: summary.loaded,
+            nodes: summary.stats.nodes,
+            error: summary.error
+          },
+          reload: { name: reload.workspaceName, loaded: reload.loaded, nodes: reload.stats.nodes, error: reload.error },
+          sync: { ok: sync.ok, error: sync.error },
+          graphifyRan: scenario.graphifyRan()
+        },
+        {
+          summary: refused,
+          reload: refused,
+          sync: { ok: false, error: FOCUSED_RUNTIME_MESSAGE },
+          graphifyRan: false
+        },
+        `focused "wsl-ws" is unlisted, so the listed "${LOCAL_ID}" must be neither read nor scanned`
+      );
+    });
+  });
+}
+
 test('S9: a hanging share gives the runtime message within the bound and is not read again', async () => {
   let reads = 0;
   const scenario = buildScenario('S9', {
