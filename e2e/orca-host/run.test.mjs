@@ -60,8 +60,12 @@ const handles = [];
 let tempRoot;
 let host;
 let pluginKey;
+let withGraphPath;
+let remoteRepoPath;
+// The id form the plugin's workspace.list uses: identity:...
 let localWithGraph;
 let localNoGraph;
+// The id form `orca worktree list` uses: <repoId>::<path>.
 let remoteWorkspaceId;
 
 function git(cwd, ...args) {
@@ -101,11 +105,12 @@ before(
   async () => {
     // realpath: the OS temp directory may be a symlink, and Orca reports resolved paths.
     tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-e2e-')));
-    const withGraphPath = createRepo('with-graph', SAMPLE_GRAPH);
+    withGraphPath = createRepo('with-graph', SAMPLE_GRAPH);
     const noGraphPath = createRepo('no-graph', null);
 
     const [startedHost, remote] = await startBoth();
     host = startedHost;
+    remoteRepoPath = remote.repoPath;
     assert.equal(
       fs.existsSync(remote.repoPath),
       false,
@@ -113,8 +118,8 @@ before(
     );
 
     const environment = await pairRemote(host, remote, 'e2e-remote');
-    localWithGraph = (await addRepo(host, { path: withGraphPath })).workspaceId;
-    localNoGraph = (await addRepo(host, { path: noGraphPath })).workspaceId;
+    localWithGraph = (await addRepo(host, { path: withGraphPath })).listedWorkspaceId;
+    localNoGraph = (await addRepo(host, { path: noGraphPath })).listedWorkspaceId;
     remoteWorkspaceId = (
       await addRepo(host, { path: remote.repoPath, environment: environment.environmentId })
     ).workspaceId;
@@ -148,26 +153,37 @@ test('S2: a local workspace without a graph says to run graphify extract', async
   assert.match(String(summary.error), /graphify extract/);
 });
 
-// Expected to stay red until PR #6 (issue #3) is merged: main has no remote-runtime message.
-// PR #6 as of 7014f2d still fails here: for an id that workspace.list does not return,
-// resolveIndex() uses the first listed workspace, so it answers with a local graph instead.
-test('S7: a workspace in a paired remote runtime reports the runtime, not a missing workspace', async () => {
+// A headless worker cannot see paired runtimes: its project.list and workspace.list hold only local
+// entries and it has no focused workspace, so it cannot tell that this id is remote. The "remote
+// runtime" wording is covered by the S7m mock tests in hosts/orca/src/worker.test.ts.
+test('S7: a workspace in a paired remote runtime is reported as not open, never as a local graph', async () => {
   const summary = await request(host, pluginKey, 'graph.summary', { workspaceId: remoteWorkspaceId });
   assert.equal(
     summary.loaded,
     false,
     `the remote workspace must not load a graph, got one for ${summary.workspaceId}`
   );
-  assert.match(String(summary.error), /runtime|remote/i);
-  assert.doesNotMatch(String(summary.error), /No workspace is open/);
+  assert.equal(summary.workspaceId, remoteWorkspaceId);
+  assert.equal(summary.stats.nodes, 0);
+  assert.equal(summary.error, `Workspace ${remoteWorkspaceId} is not open in this Orca window.`);
 });
 
 test('known-limitation: workspaces.list does not include the paired runtime workspace', async () => {
-  const ids = (await request(host, pluginKey, 'workspaces.list', {})).map((workspace) => workspace.id);
+  const workspaces = await request(host, pluginKey, 'workspaces.list', {});
   // Without this, an empty list would pass the check below.
-  assert.ok(ids.includes(localWithGraph), 'workspaces.list must include the local workspace');
   assert.ok(
-    !ids.includes(remoteWorkspaceId),
+    workspaces.some((workspace) => workspace.id === localWithGraph && workspace.path === withGraphPath),
+    'workspaces.list must include the local workspace'
+  );
+  // By path and project, not by id: the list uses another id form than remoteWorkspaceId. The name is
+  // "<project> (<workspace>)", or only one of them.
+  const project = path.posix.basename(remoteRepoPath);
+  assert.deepEqual(
+    workspaces.filter(
+      ({ name, path: listedPath }) =>
+        listedPath === remoteRepoPath || name === project || name.startsWith(`${project} (`)
+    ),
+    [],
     'Orca may now list workspaces from paired runtimes — revisit issue #3 (https://github.com/AdamRussak/graphify-studio/issues/3)'
   );
 });

@@ -1200,6 +1200,49 @@ test('S7m: with no focused workspace, a request without a workspaceId uses the l
   }
 });
 
+// Orca has two ids for one workspace: workspace.list uses `identity:wt2:local:<uuid>`, while
+// `orca worktree list` uses `<repoId>::<path>`. A listed row's projectId is the repoId.
+const LISTED_IDENTITY = 'identity:wt2:local:c03b5f42-7406-4e6e-bb2a-1944f5e2811c';
+const FOCUSED_IDENTITY = 'identity:wt2:local:91d2be07-5a3e-4f0b-8c11-6a7de0b4c9f2';
+const CLOSED_WORKTREE_ID = `${DERIVED_REPO_ID}::/home/u/closed-worktree`;
+
+/** Two listed worktrees of one repo: the one in `localDir` has the graph, the focused one has none. */
+const identityWorktrees: ScenarioOptions = {
+  ...onPlatform('linux'),
+  focusedId: FOCUSED_IDENTITY,
+  projects: [derivedProject('local')],
+  workspaces: (localDir) => [
+    { ...workspaceRow(FOCUSED_IDENTITY, `${localDir}-focused`, 'local'), projectId: DERIVED_REPO_ID },
+    { ...workspaceRow(LISTED_IDENTITY, localDir, 'local'), projectId: DERIVED_REPO_ID }
+  ]
+};
+
+test('S7m: a `<repoId>::<path>` id uses the listed workspace with that projectId and path', async () => {
+  const scenario = buildScenario('S7m', identityWorktrees);
+  await runScenario(scenario, async (mounted) => {
+    const workspaceId = `${DERIVED_REPO_ID}::${scenario.localDir}`;
+    const summary = await mounted.request('graph.summary', { workspaceId });
+    const reload = await mounted.request('graph.reload', { workspaceId });
+    const sync = await mounted.request('graph.sync', { workspaceId, mode: 'update' });
+    // The answer carries the listed id, so that the panel can find it in workspaces.list.
+    const loaded = { id: LISTED_IDENTITY, nodes: 3, error: undefined };
+    assert.deepEqual(
+      {
+        summary: { id: summary.workspaceId, nodes: summary.stats.nodes, error: summary.error },
+        reload: { id: reload.workspaceId, nodes: reload.stats.nodes, error: reload.error },
+        sync: { ok: sync.ok, id: sync.summary?.workspaceId, error: sync.error },
+        graphifyRan: scenario.graphifyRan()
+      },
+      { summary: loaded, reload: loaded, sync: { ok: true, id: LISTED_IDENTITY, error: undefined }, graphifyRan: true },
+      'the id names a listed workspace by repo and path, so it must not be refused'
+    );
+  });
+});
+
+test('S7m: a `<repoId>::<path>` id whose path is not listed is refused, even when its repo is listed', async () => {
+  await expectUnlisted(identityWorktrees, CLOSED_WORKTREE_ID, notOpenMessage(CLOSED_WORKTREE_ID));
+});
+
 test('S9: a hanging share gives the runtime message within the bound and is not read again', async () => {
   let reads = 0;
   const scenario = buildScenario('S9', {
