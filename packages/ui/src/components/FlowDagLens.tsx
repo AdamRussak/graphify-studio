@@ -85,14 +85,23 @@ export function FlowDagLens({
 
   useEffect(() => {
     setSelectedRelations([]);
-  }, [workspaceId, summary.gods]);
+  }, [workspaceId]);
 
-  // An external shortest-path target wins over the default god. A new gods
-  // array (summary refresh or filter reload) must not replace it; gods[1]
-  // applies only when there is no external target, including a workspace switch.
+  // Replace the target only when the workspace or the external target changes.
+  // A summary refresh keeps a picked target, and fills gods[1] only while none is set.
+  const targetScopeRef = useRef({ workspaceId, externalTargetNodeId });
   useEffect(() => {
-    setTargetNodeId(externalTargetNodeId ?? summary.gods[1]?.id ?? summary.gods[0]?.id ?? '');
-  }, [workspaceId, summary.gods, externalTargetNodeId]);
+    const previous = targetScopeRef.current;
+    const scopeChanged =
+      previous.workspaceId !== workspaceId || previous.externalTargetNodeId !== externalTargetNodeId;
+    targetScopeRef.current = { workspaceId, externalTargetNodeId };
+    const fallback = externalTargetNodeId ?? summary.gods[1]?.id ?? summary.gods[0]?.id ?? '';
+    if (scopeChanged) {
+      setTargetNodeId(fallback);
+      return;
+    }
+    setTargetNodeId((current) => current || fallback);
+  }, [workspaceId, externalTargetNodeId, summary.gods]);
 
   const effectiveFocusId =
     focusNodeId ?? summary.defaultFocusNodeId ?? summary.gods[0]?.id ?? '';
@@ -121,6 +130,11 @@ export function FlowDagLens({
     );
   };
 
+  const requestedRelations = useMemo(
+    () => selectedRelations.filter((relation) => availableRelations.includes(relation)),
+    [selectedRelations, availableRelations]
+  );
+
   useEffect(() => {
     let cancelled = false;
 
@@ -134,7 +148,7 @@ export function FlowDagLens({
           targetNodeId: mode === 'path' ? targetNodeId || undefined : undefined,
           communityId: mode === 'community' ? effectiveCommunityId || undefined : undefined,
           depth,
-          relations: selectedRelations.length > 0 ? selectedRelations : undefined,
+          relations: requestedRelations.length > 0 ? requestedRelations : undefined,
           includeInferred,
           maxNodes: 120,
           language: language || undefined,
@@ -197,7 +211,7 @@ export function FlowDagLens({
     targetNodeId,
     effectiveCommunityId,
     depth,
-    selectedRelations,
+    requestedRelations,
     includeInferred,
     language,
     folder,

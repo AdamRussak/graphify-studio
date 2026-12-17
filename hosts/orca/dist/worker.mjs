@@ -8315,6 +8315,7 @@ var DEFAULT_GRAPH_PATH = "graphify-out/graph.json";
 var NO_WORKSPACE_ERROR = "No workspace is open";
 var NO_WORKSPACE_SCAN_ERROR = "No workspace is open to scan.";
 var UNLISTED_RUNTIME_ERROR = "The focused workspace is open in a remote runtime (WSL or SSH) that this worker cannot reach.";
+var NO_WORKSPACE_ID = "none";
 var WATCH_DEBOUNCE_MS = 300;
 var LAUNCHABLE_AGENTS = /* @__PURE__ */ new Set([
   "claude",
@@ -8482,9 +8483,12 @@ async function listedWorkspaces(orca, contextOverride) {
     readGraphPath(orca)
   ]);
   const projectById = /* @__PURE__ */ new Map();
+  const projectHostByRepoId = /* @__PURE__ */ new Map();
   for (const project of projectListed.projects) {
     if (project.id) {
-      projectById.set(project.id, { name: project.name, path: project.path, hostId: project.hostId ?? null });
+      const hostId = project.hostId ?? null;
+      projectById.set(project.id, { name: project.name, path: project.path, hostId });
+      projectHostByRepoId.set(project.id, hostId);
     }
   }
   const rows = listed.workspaces ?? [];
@@ -8508,14 +8512,14 @@ async function listedWorkspaces(orca, contextOverride) {
   if (!projectListed.failed && rows.length === 0 && context?.workspaceId) {
     const derived = await deriveWorkspaceFromId(context, projectById, relativeGraphPath);
     if (derived) {
-      return { workspaces: [derived], focused: derived, context };
+      return { workspaces: [derived], focused: derived, context, projectHostByRepoId };
     }
   }
-  const focused = mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ?? mapped[0] ?? null;
+  const focused = mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ?? (context?.workspaceId ? null : mapped[0] ?? null);
   if (focused) {
     mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
   }
-  return { workspaces: mapped, focused, context: context ?? null };
+  return { workspaces: mapped, focused, context: context ?? null, projectHostByRepoId };
 }
 function wslProbeOptions() {
   if (!wslProbeForTests) return {};
@@ -8571,18 +8575,45 @@ function isUnlistedRemoteFocus(listing) {
   }
   return listing.workspaces.length === 0 && context.displayName.length > 0;
 }
-function isRecognisableRemoteWorkspaceId(workspaceId) {
-  if (parseWorkspaceIdPath(workspaceId)) return true;
-  const decoded = decodeHostId2(workspaceId);
-  return workspaceId.startsWith("ssh:") || decoded.startsWith("ssh:") || decoded.startsWith("runtime:");
+function concreteWorkspaceId(workspaceId) {
+  if (!workspaceId || workspaceId === NO_WORKSPACE_ID) return void 0;
+  return workspaceId;
 }
-function unlistedWorkspaceIndex(workspaceId) {
-  const remote = isRecognisableRemoteWorkspaceId(workspaceId);
+function nonEmptyProjectHostId(workspaceId, listing) {
+  const separator = workspaceId.indexOf("::");
+  if (separator <= 0) return null;
+  const hostId = listing.projectHostByRepoId.get(workspaceId.slice(0, separator));
+  if (typeof hostId !== "string" || hostId.length === 0) return null;
+  return hostId;
+}
+function hasHostPrefix(workspaceId, prefix) {
+  const decoded = decodeHostId2(workspaceId);
+  return workspaceId.startsWith(prefix) || decoded.startsWith(prefix);
+}
+function isRemoteUnlistedWorkspace(workspaceId, listing) {
+  if (hasHostPrefix(workspaceId, "ssh:") || hasHostPrefix(workspaceId, "runtime:")) return true;
+  const hostId = nonEmptyProjectHostId(workspaceId, listing);
+  if (hostId && hostId !== "local" && decodeHostId2(hostId) !== "local") return true;
+  if (!hostId) {
+    const platform = wslProbeForTests?.platform ?? process.platform;
+    return platform === "win32" && parseWorkspaceIdPath(workspaceId) !== null;
+  }
+  return false;
+}
+function unlistedWorkspaceError(workspaceId, listing) {
+  if (workspaceId === listing.context?.workspaceId) return UNLISTED_RUNTIME_ERROR;
+  if (isRemoteUnlistedWorkspace(workspaceId, listing)) {
+    return `Workspace ${workspaceId} is in a remote runtime (WSL or SSH) that this worker cannot reach.`;
+  }
+  return `Workspace ${workspaceId} is not open in this Orca window.`;
+}
+function unlistedWorkspaceIndex(workspaceId, listing) {
+  const focused = workspaceId === listing.context?.workspaceId;
   return new GraphIndex(null, null, {
     workspaceId,
-    workspaceName: remote ? "Remote workspace" : workspaceId,
+    workspaceName: focused ? listing.context?.displayName || workspaceId : workspaceId,
     graphPath: null,
-    error: remote ? UNLISTED_RUNTIME_ERROR : `Workspace ${workspaceId} is not open in this Orca window.`
+    error: unlistedWorkspaceError(workspaceId, listing)
   });
 }
 function remoteHostError(hostId) {
@@ -8605,14 +8636,14 @@ function decodeHostId2(hostId) {
 function missingWorkspaceIndex(workspaceId, listing) {
   if (isUnlistedRemoteFocus(listing) && listing.context) {
     return new GraphIndex(null, null, {
-      workspaceId: workspaceId || listing.context.workspaceId || "none",
+      workspaceId: workspaceId || listing.context.workspaceId || NO_WORKSPACE_ID,
       workspaceName: listing.context.displayName || "Remote workspace",
       graphPath: null,
       error: UNLISTED_RUNTIME_ERROR
     });
   }
   return new GraphIndex(null, null, {
-    workspaceId: workspaceId || "none",
+    workspaceId: workspaceId || NO_WORKSPACE_ID,
     workspaceName: "No workspace",
     graphPath: null,
     error: NO_WORKSPACE_ERROR
@@ -8737,14 +8768,15 @@ async function ensureDiskIndex(orca, workspace) {
   return remember(workspace.id, entry);
 }
 async function resolveIndex(orca, workspaceId) {
-  if (workspaceId) {
-    const cached = cache.get(workspaceId);
+  const requestedId = concreteWorkspaceId(workspaceId);
+  if (requestedId) {
+    const cached = cache.get(requestedId);
     if (cached?.source === "document") return cached.index;
     const listing2 = await listedWorkspaces(orca);
-    const match = listing2.workspaces.find((workspace) => workspace.id === workspaceId);
+    const match = listing2.workspaces.find((workspace) => workspace.id === requestedId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
-    return unlistedWorkspaceIndex(workspaceId);
+    return unlistedWorkspaceIndex(requestedId, listing2);
   }
   const documentEntry = [...cache.values()].find((entry) => entry.source === "document");
   const listing = await listedWorkspaces(orca);
@@ -8798,12 +8830,14 @@ async function listWorkspaceInfos(orca) {
   });
 }
 async function reloadWorkspace(orca, workspaceId) {
+  const requestedId = concreteWorkspaceId(workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = workspaceId ? listing.workspaces.find((workspace) => workspace.id === workspaceId) : listing.focused;
+  const target = requestedId ? listing.workspaces.find((workspace) => workspace.id === requestedId) : listing.focused;
   if (!target) {
-    const cached = workspaceId ? cache.get(workspaceId) : void 0;
+    const cached = requestedId ? cache.get(requestedId) : void 0;
     if (cached) return cached.index.getSummary();
-    return missingWorkspaceIndex(workspaceId, listing).getSummary();
+    if (requestedId) return unlistedWorkspaceIndex(requestedId, listing).getSummary();
+    return missingWorkspaceIndex(void 0, listing).getSummary();
   }
   cache.delete(target.id);
   const index = await ensureDiskIndex(orca, target);
@@ -8826,15 +8860,16 @@ async function reloadFocused(orca) {
 }
 async function syncGraph(orca, input) {
   const mode = input.mode === "extract" ? "extract" : "update";
+  const requestedId = concreteWorkspaceId(input.workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = input.workspaceId ? listing.workspaces.find((workspace) => workspace.id === input.workspaceId) : listing.focused;
+  const target = requestedId ? listing.workspaces.find((workspace) => workspace.id === requestedId) : listing.focused;
   if (!target) {
     return {
       ok: false,
       mode,
       durationMs: 0,
       command: scanCommand(mode),
-      error: isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
+      error: requestedId ? unlistedWorkspaceError(requestedId, listing) : isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
     };
   }
   if (target.idDerived) {

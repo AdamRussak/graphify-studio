@@ -67,6 +67,8 @@ const NO_WORKSPACE_ERROR = 'No workspace is open';
 const NO_WORKSPACE_SCAN_ERROR = 'No workspace is open to scan.';
 const UNLISTED_RUNTIME_ERROR =
   'The focused workspace is open in a remote runtime (WSL or SSH) that this worker cannot reach.';
+/** Sentinel `missingWorkspaceIndex` stores when nothing is open. Callers must treat it as no id. */
+const NO_WORKSPACE_ID = 'none';
 const WATCH_DEBOUNCE_MS = 300;
 const LAUNCHABLE_AGENTS = new Set([
   'claude',
@@ -126,6 +128,8 @@ interface WorkspaceListing {
   workspaces: ListedWorkspace[];
   focused: ListedWorkspace | null;
   context: WorkspaceContextShape | null;
+  /** hostId from project.list, keyed by repo id. A missing or empty value is no host info. */
+  projectHostByRepoId: Map<string, string | null>;
 }
 
 interface CacheEntry {
@@ -320,9 +324,12 @@ async function listedWorkspaces(
     readGraphPath(orca)
   ]);
   const projectById = new Map<string, { name: string; path: string; hostId: string | null }>();
+  const projectHostByRepoId = new Map<string, string | null>();
   for (const project of projectListed.projects) {
     if (project.id) {
-      projectById.set(project.id, { name: project.name, path: project.path, hostId: project.hostId ?? null });
+      const hostId = project.hostId ?? null;
+      projectById.set(project.id, { name: project.name, path: project.path, hostId });
+      projectHostByRepoId.set(project.id, hostId);
     }
   }
 
@@ -350,15 +357,19 @@ async function listedWorkspaces(
   if (!projectListed.failed && rows.length === 0 && context?.workspaceId) {
     const derived = await deriveWorkspaceFromId(context, projectById, relativeGraphPath);
     if (derived) {
-      return { workspaces: [derived], focused: derived, context };
+      return { workspaces: [derived], focused: derived, context, projectHostByRepoId };
     }
   }
 
-  const focused = mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ?? mapped[0] ?? null;
+  // A focused id that workspace.list omitted must not be replaced by another row.
+  // With no focused id, the first listed workspace is still the fallback.
+  const focused =
+    mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ??
+    (context?.workspaceId ? null : (mapped[0] ?? null));
   if (focused) {
     mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
   }
-  return { workspaces: mapped, focused, context: context ?? null };
+  return { workspaces: mapped, focused, context: context ?? null, projectHostByRepoId };
 }
 
 function wslProbeOptions(): WorkspaceIdFsProbe {
@@ -433,30 +444,56 @@ function isUnlistedRemoteFocus(listing: WorkspaceListing): boolean {
   return listing.workspaces.length === 0 && context.displayName.length > 0;
 }
 
-/**
- * An explicit id this worker can recognise as a remote runtime without a
- * workspace.list row: the WSL `<repoId>::<absolute POSIX path>` form, or an
- * id that already carries an ssh: / runtime: host prefix.
- */
-function isRecognisableRemoteWorkspaceId(workspaceId: string): boolean {
-  if (parseWorkspaceIdPath(workspaceId)) return true;
-  const decoded = decodeHostId(workspaceId);
-  return (
-    workspaceId.startsWith('ssh:') ||
-    decoded.startsWith('ssh:') ||
-    decoded.startsWith('runtime:')
-  );
+/** `none` is the id stored when no workspace is open, so it is not an explicit id. */
+function concreteWorkspaceId(workspaceId?: string): string | undefined {
+  if (!workspaceId || workspaceId === NO_WORKSPACE_ID) return undefined;
+  return workspaceId;
 }
 
-function unlistedWorkspaceIndex(workspaceId: string): GraphIndex {
-  const remote = isRecognisableRemoteWorkspaceId(workspaceId);
+function nonEmptyProjectHostId(workspaceId: string, listing: WorkspaceListing): string | null {
+  const separator = workspaceId.indexOf('::');
+  if (separator <= 0) return null;
+  const hostId = listing.projectHostByRepoId.get(workspaceId.slice(0, separator));
+  if (typeof hostId !== 'string' || hostId.length === 0) return null;
+  return hostId;
+}
+
+function hasHostPrefix(workspaceId: string, prefix: 'ssh:' | 'runtime:'): boolean {
+  const decoded = decodeHostId(workspaceId);
+  return workspaceId.startsWith(prefix) || decoded.startsWith(prefix);
+}
+
+/**
+ * An explicit unlisted id is remote when it carries an ssh:/runtime: prefix,
+ * its project.list row names a non-local host, or (on win32) it is a POSIX
+ * path with no host info. A `<repoId>::<posix path>` id is not remote by itself.
+ */
+function isRemoteUnlistedWorkspace(workspaceId: string, listing: WorkspaceListing): boolean {
+  if (hasHostPrefix(workspaceId, 'ssh:') || hasHostPrefix(workspaceId, 'runtime:')) return true;
+  const hostId = nonEmptyProjectHostId(workspaceId, listing);
+  if (hostId && hostId !== 'local' && decodeHostId(hostId) !== 'local') return true;
+  if (!hostId) {
+    const platform = wslProbeForTests?.platform ?? process.platform;
+    return platform === 'win32' && parseWorkspaceIdPath(workspaceId) !== null;
+  }
+  return false;
+}
+
+function unlistedWorkspaceError(workspaceId: string, listing: WorkspaceListing): string {
+  if (workspaceId === listing.context?.workspaceId) return UNLISTED_RUNTIME_ERROR;
+  if (isRemoteUnlistedWorkspace(workspaceId, listing)) {
+    return `Workspace ${workspaceId} is in a remote runtime (WSL or SSH) that this worker cannot reach.`;
+  }
+  return `Workspace ${workspaceId} is not open in this Orca window.`;
+}
+
+function unlistedWorkspaceIndex(workspaceId: string, listing: WorkspaceListing): GraphIndex {
+  const focused = workspaceId === listing.context?.workspaceId;
   return new GraphIndex(null, null, {
     workspaceId,
-    workspaceName: remote ? 'Remote workspace' : workspaceId,
+    workspaceName: focused ? listing.context?.displayName || workspaceId : workspaceId,
     graphPath: null,
-    error: remote
-      ? UNLISTED_RUNTIME_ERROR
-      : `Workspace ${workspaceId} is not open in this Orca window.`
+    error: unlistedWorkspaceError(workspaceId, listing)
   });
 }
 
@@ -482,14 +519,14 @@ function decodeHostId(hostId: string): string {
 function missingWorkspaceIndex(workspaceId: string | undefined, listing: WorkspaceListing): GraphIndex {
   if (isUnlistedRemoteFocus(listing) && listing.context) {
     return new GraphIndex(null, null, {
-      workspaceId: workspaceId || listing.context.workspaceId || 'none',
+      workspaceId: workspaceId || listing.context.workspaceId || NO_WORKSPACE_ID,
       workspaceName: listing.context.displayName || 'Remote workspace',
       graphPath: null,
       error: UNLISTED_RUNTIME_ERROR
     });
   }
   return new GraphIndex(null, null, {
-    workspaceId: workspaceId || 'none',
+    workspaceId: workspaceId || NO_WORKSPACE_ID,
     workspaceName: 'No workspace',
     graphPath: null,
     error: NO_WORKSPACE_ERROR
@@ -646,16 +683,17 @@ async function ensureDiskIndex(orca: OrcaWorkerApi, workspace: ListedWorkspace):
 }
 
 async function resolveIndex(orca: OrcaWorkerApi, workspaceId?: string): Promise<GraphIndex> {
+  const requestedId = concreteWorkspaceId(workspaceId);
   // Id-derived WSL rows come from listedWorkspaces and are loaded read-only.
-  if (workspaceId) {
-    const cached = cache.get(workspaceId);
+  if (requestedId) {
+    const cached = cache.get(requestedId);
     if (cached?.source === 'document') return cached.index;
     const listing = await listedWorkspaces(orca);
-    const match = listing.workspaces.find((workspace) => workspace.id === workspaceId);
+    const match = listing.workspaces.find((workspace) => workspace.id === requestedId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
     // Never substitute the focused workspace for an id the caller named.
-    return unlistedWorkspaceIndex(workspaceId);
+    return unlistedWorkspaceIndex(requestedId, listing);
   }
 
   const documentEntry = [...cache.values()].find((entry) => entry.source === 'document');
@@ -728,14 +766,16 @@ async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]>
 }
 
 async function reloadWorkspace(orca: OrcaWorkerApi, workspaceId?: string): Promise<GraphSummary> {
+  const requestedId = concreteWorkspaceId(workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = workspaceId
-    ? listing.workspaces.find((workspace) => workspace.id === workspaceId)
+  const target = requestedId
+    ? listing.workspaces.find((workspace) => workspace.id === requestedId)
     : listing.focused;
   if (!target) {
-    const cached = workspaceId ? cache.get(workspaceId) : undefined;
+    const cached = requestedId ? cache.get(requestedId) : undefined;
     if (cached) return cached.index.getSummary();
-    return missingWorkspaceIndex(workspaceId, listing).getSummary();
+    if (requestedId) return unlistedWorkspaceIndex(requestedId, listing).getSummary();
+    return missingWorkspaceIndex(undefined, listing).getSummary();
   }
   cache.delete(target.id);
   const index = await ensureDiskIndex(orca, target);
@@ -763,9 +803,10 @@ async function syncGraph(
   input: GraphifyRpcMap['graph.sync']['input']
 ): Promise<GraphSyncResult> {
   const mode: GraphSyncMode = input.mode === 'extract' ? 'extract' : 'update';
+  const requestedId = concreteWorkspaceId(input.workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = input.workspaceId
-    ? listing.workspaces.find((workspace) => workspace.id === input.workspaceId)
+  const target = requestedId
+    ? listing.workspaces.find((workspace) => workspace.id === requestedId)
     : listing.focused;
   if (!target) {
     return {
@@ -773,7 +814,11 @@ async function syncGraph(
       mode,
       durationMs: 0,
       command: scanCommand(mode),
-      error: isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
+      error: requestedId
+        ? unlistedWorkspaceError(requestedId, listing)
+        : isUnlistedRemoteFocus(listing)
+          ? UNLISTED_RUNTIME_ERROR
+          : NO_WORKSPACE_SCAN_ERROR
     };
   }
 
