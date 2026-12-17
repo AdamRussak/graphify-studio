@@ -28,6 +28,12 @@ jobs:
           distribution: Ubuntu-24.04
           wsl-version: '1'
 
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build protocol and core
+        run: npm run build:protocol && npm run build:core
+
       - name: Create WSL fixture repo and start distro
         shell: pwsh
         run: |
@@ -64,18 +70,24 @@ jobs:
 
           Add-Content -Path $env:GITHUB_ENV -Value "GRAPHIFY_E2E_WSL_DISTRO=$distro"
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build protocol and core
-        run: npm run build:protocol && npm run build:core
-
       - name: Run S11 real WSL tests (must not skip)
         shell: bash
         env:
           REPORT_PATH: ${{ runner.temp }}/wsl-real-vitest.json
         run: |
           set -euo pipefail
+          # Keep the distro alive across the 15s WSL idle timeout while Vitest runs.
+          MSYS_NO_PATHCONV=1 wsl.exe -d "$GRAPHIFY_E2E_WSL_DISTRO" -- sleep 300 >/dev/null 2>&1 &
+          WSL_HOLD_PID=$!
+          trap 'kill "$WSL_HOLD_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            if MSYS_NO_PATHCONV=1 wsl.exe -d "$GRAPHIFY_E2E_WSL_DISTRO" -- true; then
+              break
+            fi
+            sleep 0.5
+          done
+          MSYS_NO_PATHCONV=1 wsl.exe -d "$GRAPHIFY_E2E_WSL_DISTRO" -- true
+
           npx --workspace=@graphify-studio/core vitest run tests/wsl-real.test.ts \
             --reporter=verbose \
             --reporter=json \
@@ -99,12 +111,17 @@ jobs:
   orca-latest-canary:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    concurrency:
+      group: nightly-canary
+      cancel-in-progress: false
     permissions:
       contents: read
       issues: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js 22
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -124,13 +141,15 @@ jobs:
         run: npm run build
 
       - name: Run Orca plugin tests
+        timeout-minutes: 5
         run: npm run test:orca
 
       - name: Run Orca host E2E tests
+        timeout-minutes: 10
         run: npm run test:e2e:host
 
       - name: Open or update canary failure issue
-        if: failure()
+        if: failure() && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -147,9 +166,10 @@ jobs:
           EXISTING_NUMBER="$(gh issue list \
             --repo "$GH_REPO" \
             --state open \
-            --search "$TITLE in:title" \
+            --author 'app/github-actions' \
+            --limit 100 \
             --json number,title \
-            | jq --arg title "$TITLE" -r '.[] | select(.title == $title) | .number' | head -n 1 || true)"
+            | jq -r --arg title "$TITLE" '[.[] | select(.title == $title) | .number] | min // empty')"
 
           if [[ -n "$EXISTING_NUMBER" ]]; then
             gh issue comment "$EXISTING_NUMBER" --repo "$GH_REPO" --body "$BODY"
