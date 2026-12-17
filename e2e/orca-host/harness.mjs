@@ -19,10 +19,12 @@ const REMOTE_READY_MS = 180_000;
 const WORKSPACE_WAIT_MS = 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
-/** @type {Map<string, { child: import('node:child_process').ChildProcess, staged: string[] }>} */
+/** @type {Map<string, { child: import('node:child_process').ChildProcess, staged: string[], bin: string }>} */
 const hosts = new Map();
-/** @type {Map<string, { project: string, composeEnv: NodeJS.ProcessEnv }>} */
+/** @type {Map<string, { project: string, composeEnv: NodeJS.ProcessEnv, containerId?: string }>} */
 const remotes = new Map();
+
+const SHUTDOWN_MS = 25_000;
 
 class HarnessError extends Error {
   constructor(message, options) {
@@ -171,8 +173,13 @@ function killChildGroup(child) {
 function stopChild(child) {
   // A signaled child can keep exitCode null while signalCode is set. Waiting
   // on a later 'exit' event then never settles, and teardown never reaches
-  // the rest of the handles.
-  if (!child || child.exitCode != null || child.signalCode != null) return Promise.resolve();
+  // the rest of the handles. The leader's exit does not reap grandchildren,
+  // which keep writing the data dir, so the group is killed either way.
+  if (!child) return Promise.resolve();
+  if (child.exitCode != null || child.signalCode != null) {
+    killChildGroup(child);
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
     let settled = false;
     const finish = () => {
@@ -200,28 +207,69 @@ function stopChild(child) {
 }
 
 function killRegisteredHosts() {
-  for (const { child } of hosts.values()) {
-    if (!child || child.exitCode != null || child.signalCode != null) continue;
-    killChildGroup(child);
-  }
+  for (const { child } of hosts.values()) killChildGroup(child);
 }
 
-// Detached serve survives the test process. Kill only hosts this module spawned.
+function registeredHandles() {
+  /** @type {Array<Record<string, unknown>>} */
+  const handles = [];
+  for (const [dataDir, meta] of hosts) {
+    handles.push({ bin: meta.bin, dataDir, port: 0, env: {} });
+  }
+  const seen = new Set();
+  for (const record of remotes.values()) {
+    if (seen.has(record.project)) continue;
+    seen.add(record.project);
+    handles.push({
+      containerId: record.containerId || '',
+      project: record.project,
+      port: 0,
+      pairingCode: '',
+      repoPath: REMOTE_REPO,
+    });
+  }
+  return handles;
+}
+
+let shuttingDown = false;
+
+async function shutdownRegistered(exitCode) {
+  if (shuttingDown) {
+    process.exit(exitCode);
+    return;
+  }
+  shuttingDown = true;
+  const handles = registeredHandles();
+  let timer;
+  const limit = new Promise((resolve) => {
+    timer = setTimeout(resolve, SHUTDOWN_MS);
+  });
+  try {
+    await Promise.race([teardown(...handles), limit]);
+  } catch {
+    // Still exit. The limit, or a teardown error, must not leave the process running.
+  } finally {
+    clearTimeout(timer);
+    killRegisteredHosts();
+  }
+  process.exit(exitCode);
+}
+
+// Detached serve survives the test process. `exit` can only kill; signals get a bounded teardown.
 process.on('exit', killRegisteredHosts);
 process.on('SIGINT', () => {
-  killRegisteredHosts();
-  process.exit(130);
+  void shutdownRegistered(130);
 });
 process.on('SIGTERM', () => {
-  killRegisteredHosts();
-  process.exit(143);
+  void shutdownRegistered(143);
 });
 
 async function waitForHostReady(child, readStdout, port) {
   const deadline = Date.now() + HOST_READY_MS;
   while (Date.now() < deadline) {
-    if (child.exitCode != null) {
-      throw new HarnessError(`orca serve exited ${child.exitCode} before it was ready`);
+    if (child.exitCode != null || child.signalCode != null) {
+      const how = child.signalCode != null ? `signal ${child.signalCode}` : `code ${child.exitCode}`;
+      throw new HarnessError(`orca serve exited (${how}) before it was ready`);
     }
     const ready = extractReady(readStdout());
     if (ready) {
@@ -244,7 +292,7 @@ async function startHostOnPort(bin, port) {
     ['serve', '--bind', '127.0.0.1', '--refuse-public', '--port', String(port), '--json'],
     { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
   );
-  hosts.set(dataDir, { child, staged: [] });
+  hosts.set(dataDir, { child, staged: [], bin });
   child.on('error', () => {
     // spawn failures also reject waitForHostReady via the exit path
   });
@@ -260,7 +308,7 @@ async function startHostOnPort(bin, port) {
   } catch (error) {
     await stopChild(child);
     hosts.delete(dataDir);
-    await fs.promises.rm(dataDir, { recursive: true, force: true });
+    await removeTree(dataDir);
     throw error;
   }
   return { bin, dataDir, port, env };
@@ -360,11 +408,13 @@ export async function startRemoteRuntime(opts) {
     if (!containerId) {
       throw new HarnessError('docker compose did not report a remote-runtime container');
     }
+    record.containerId = containerId;
     remotes.set(containerId, record);
     const pairingCode = await waitForPairing(containerId, port);
     return { containerId, port, pairingCode, repoPath: REMOTE_REPO };
   } catch (error) {
-    const cleanupError = await releaseRemote(record, containerId);
+    const afterTimeout = error instanceof Error && /\btimed out\b/.test(error.message);
+    const cleanupError = await releaseRemote(record, containerId, { afterTimeout });
     if (cleanupError) {
       const primary = error instanceof Error ? error : new HarnessError(String(error));
       throw new AggregateError([primary, cleanupError], redact(`${primary.message}; ${cleanupError.message}`));
@@ -526,7 +576,11 @@ async function teardownHost(handle) {
   for (const dir of meta?.staged ?? []) {
     await fs.promises.rm(dir, { recursive: true, force: true });
   }
-  await fs.promises.rm(handle.dataDir, { recursive: true, force: true });
+  await removeTree(handle.dataDir);
+}
+
+function removeTree(dir) {
+  return fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 async function composeDown(record) {
@@ -541,13 +595,48 @@ async function composeDown(record) {
   }
 }
 
-async function releaseRemote(record, containerId) {
+async function removeProjectContainers(project) {
+  const listed = await exec(
+    'docker',
+    ['ps', '-aq', '--filter', `label=com.docker.compose.project=${project}`],
+    { timeout: 30_000 }
+  );
+  if (listed.exitCode !== 0) {
+    throw new HarnessError(
+      `docker ps failed for ${project} (${listed.exitCode})\n${redact(listed.stderr).slice(-500)}`
+    );
+  }
+  const ids = listed.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (ids.length === 0) return;
+  const removed = await exec('docker', ['rm', '-f', ...ids], { timeout: 30_000 });
+  const detail = `${removed.stderr}\n${removed.stdout}`;
+  if (removed.exitCode !== 0 && !/no such container/i.test(detail)) {
+    throw new HarnessError(`docker rm failed for ${project}: ${redact(detail).slice(-500)}`);
+  }
+}
+
+async function releaseRemote(record, containerId, opts = {}) {
   remotes.delete(record.project);
   if (containerId) remotes.delete(containerId);
   /** @type {Error[]} */
   const errors = [];
   try {
     await composeDown(record);
+  } catch (error) {
+    errors.push(error instanceof Error ? error : new HarnessError(String(error)));
+  }
+  try {
+    // `up` can be killed while Docker is still creating the container, so it
+    // shows up after `down`. Sweep the project label, and once more after a
+    // short delay when the kill was a timeout.
+    await removeProjectContainers(record.project);
+    if (opts.afterTimeout) {
+      await sleep(500);
+      await removeProjectContainers(record.project);
+    }
   } catch (error) {
     errors.push(error instanceof Error ? error : new HarnessError(String(error)));
   }
