@@ -450,6 +450,33 @@ function concreteWorkspaceId(workspaceId?: string): string | undefined {
   return workspaceId;
 }
 
+/** Drops empty segments, including a trailing slash, the same way an id-derived name does. */
+function normalizedWorkspacePath(workspacePath: string): string {
+  return workspacePath
+    .split('/')
+    .filter((segment) => segment.length > 0)
+    .join('/');
+}
+
+/**
+ * workspace.list ids and `<repoId>::<path>` ids name the same workspace.
+ * Match the id first, then projectId plus the path with trailing slashes removed.
+ * The returned row keeps the listed id.
+ */
+function findListedWorkspace(listing: WorkspaceListing, workspaceId: string): ListedWorkspace | undefined {
+  const byId = listing.workspaces.find((workspace) => workspace.id === workspaceId);
+  if (byId) return byId;
+  const separator = workspaceId.indexOf('::');
+  if (separator <= 0) return undefined;
+  const repoId = workspaceId.slice(0, separator);
+  const requestedPath = normalizedWorkspacePath(workspaceId.slice(separator + 2));
+  if (!repoId || !requestedPath) return undefined;
+  return listing.workspaces.find((workspace) => {
+    if (!workspace.projectId || workspace.projectId !== repoId) return false;
+    return `${workspace.projectId}::${normalizedWorkspacePath(workspace.path)}` === `${repoId}::${requestedPath}`;
+  });
+}
+
 function nonEmptyProjectHostId(workspaceId: string, listing: WorkspaceListing): string | null {
   const separator = workspaceId.indexOf('::');
   if (separator <= 0) return null;
@@ -689,7 +716,7 @@ async function resolveIndex(orca: OrcaWorkerApi, workspaceId?: string): Promise<
     const cached = cache.get(requestedId);
     if (cached?.source === 'document') return cached.index;
     const listing = await listedWorkspaces(orca);
-    const match = listing.workspaces.find((workspace) => workspace.id === requestedId);
+    const match = findListedWorkspace(listing, requestedId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
     // Never substitute the focused workspace for an id the caller named.
@@ -768,9 +795,7 @@ async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]>
 async function reloadWorkspace(orca: OrcaWorkerApi, workspaceId?: string): Promise<GraphSummary> {
   const requestedId = concreteWorkspaceId(workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = requestedId
-    ? listing.workspaces.find((workspace) => workspace.id === requestedId)
-    : listing.focused;
+  const target = requestedId ? findListedWorkspace(listing, requestedId) : listing.focused;
   if (!target) {
     const cached = requestedId ? cache.get(requestedId) : undefined;
     if (cached) return cached.index.getSummary();
@@ -805,9 +830,7 @@ async function syncGraph(
   const mode: GraphSyncMode = input.mode === 'extract' ? 'extract' : 'update';
   const requestedId = concreteWorkspaceId(input.workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = requestedId
-    ? listing.workspaces.find((workspace) => workspace.id === requestedId)
-    : listing.focused;
+  const target = requestedId ? findListedWorkspace(listing, requestedId) : listing.focused;
   if (!target) {
     return {
       ok: false,
@@ -862,10 +885,10 @@ async function syncGraph(
 
 async function openEditor(orca: OrcaWorkerApi, input: EditorOpenRequest | undefined): Promise<EditorOpenResult> {
   const sourceFile = input?.sourceFile ?? '';
-  const { workspaces, focused } = await listedWorkspaces(orca);
+  const listing = await listedWorkspaces(orca);
   const workspace = input?.workspaceId
-    ? workspaces.find((item) => item.id === input.workspaceId) ?? null
-    : focused;
+    ? (findListedWorkspace(listing, input.workspaceId) ?? null)
+    : listing.focused;
   if (!workspace) {
     return { opened: false, note: 'No workspace is open' };
   }

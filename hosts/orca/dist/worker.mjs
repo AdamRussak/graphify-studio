@@ -8579,6 +8579,22 @@ function concreteWorkspaceId(workspaceId) {
   if (!workspaceId || workspaceId === NO_WORKSPACE_ID) return void 0;
   return workspaceId;
 }
+function normalizedWorkspacePath(workspacePath) {
+  return workspacePath.split("/").filter((segment) => segment.length > 0).join("/");
+}
+function findListedWorkspace(listing, workspaceId) {
+  const byId = listing.workspaces.find((workspace) => workspace.id === workspaceId);
+  if (byId) return byId;
+  const separator = workspaceId.indexOf("::");
+  if (separator <= 0) return void 0;
+  const repoId = workspaceId.slice(0, separator);
+  const requestedPath = normalizedWorkspacePath(workspaceId.slice(separator + 2));
+  if (!repoId || !requestedPath) return void 0;
+  return listing.workspaces.find((workspace) => {
+    if (!workspace.projectId || workspace.projectId !== repoId) return false;
+    return `${workspace.projectId}::${normalizedWorkspacePath(workspace.path)}` === `${repoId}::${requestedPath}`;
+  });
+}
 function nonEmptyProjectHostId(workspaceId, listing) {
   const separator = workspaceId.indexOf("::");
   if (separator <= 0) return null;
@@ -8773,7 +8789,7 @@ async function resolveIndex(orca, workspaceId) {
     const cached = cache.get(requestedId);
     if (cached?.source === "document") return cached.index;
     const listing2 = await listedWorkspaces(orca);
-    const match = listing2.workspaces.find((workspace) => workspace.id === requestedId);
+    const match = findListedWorkspace(listing2, requestedId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
     return unlistedWorkspaceIndex(requestedId, listing2);
@@ -8832,7 +8848,7 @@ async function listWorkspaceInfos(orca) {
 async function reloadWorkspace(orca, workspaceId) {
   const requestedId = concreteWorkspaceId(workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = requestedId ? listing.workspaces.find((workspace) => workspace.id === requestedId) : listing.focused;
+  const target = requestedId ? findListedWorkspace(listing, requestedId) : listing.focused;
   if (!target) {
     const cached = requestedId ? cache.get(requestedId) : void 0;
     if (cached) return cached.index.getSummary();
@@ -8862,7 +8878,7 @@ async function syncGraph(orca, input) {
   const mode = input.mode === "extract" ? "extract" : "update";
   const requestedId = concreteWorkspaceId(input.workspaceId);
   const listing = await listedWorkspaces(orca);
-  const target = requestedId ? listing.workspaces.find((workspace) => workspace.id === requestedId) : listing.focused;
+  const target = requestedId ? findListedWorkspace(listing, requestedId) : listing.focused;
   if (!target) {
     return {
       ok: false,
@@ -8908,8 +8924,8 @@ async function syncGraph(orca, input) {
 }
 async function openEditor(orca, input) {
   const sourceFile = input?.sourceFile ?? "";
-  const { workspaces, focused } = await listedWorkspaces(orca);
-  const workspace = input?.workspaceId ? workspaces.find((item) => item.id === input.workspaceId) ?? null : focused;
+  const listing = await listedWorkspaces(orca);
+  const workspace = input?.workspaceId ? findListedWorkspace(listing, input.workspaceId) ?? null : listing.focused;
   if (!workspace) {
     return { opened: false, note: "No workspace is open" };
   }
