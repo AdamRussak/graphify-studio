@@ -66,6 +66,7 @@ type CreateLister = (options?: {
   readdir?: (root: string) => Promise<ShareEntry[]>;
   timeoutMs?: number;
   ttlMs?: number;
+  listFallback?: () => Promise<ListedDistro[]>;
 }) => () => Promise<ListedDistro[]>;
 
 function exported<T>(name: string): T {
@@ -282,13 +283,34 @@ describe('createWslDistroLister (issue #3 bounded, cached share listing)', () =>
     expect(readdir.mock.calls.map(([root]) => root)).toEqual([LOCALHOST, LEGACY]);
   });
 
-  it('gives [] when both shares fail', async () => {
+  it('gives [] when both shares fail and the fallback finds nothing', async () => {
     const create = exported<CreateLister>('createWslDistroLister');
     const readdir = vi.fn(async (_root: string): Promise<ShareEntry[]> => {
       throw new Error('ENOENT');
     });
-    expect(await create({ readdir })()).toEqual([]);
+    const listFallback = vi.fn(async () => []);
+    expect(await create({ readdir, listFallback })()).toEqual([]);
     expect(readdir.mock.calls.map(([root]) => root)).toEqual([LOCALHOST, LEGACY]);
+    expect(listFallback).toHaveBeenCalledTimes(1);
+  });
+
+  // Node can't list a bare UNC root (readdir of \\wsl.localhost\ resolves to C:\wsl.localhost\),
+  // so on real Windows both shares fail and only the wsl.exe fallback finds the distros.
+  it('uses the fallback listing when both shares fail', async () => {
+    const create = exported<CreateLister>('createWslDistroLister');
+    const readdir = vi.fn(async (_root: string): Promise<ShareEntry[]> => {
+      throw new Error('ENOENT');
+    });
+    const listFallback = vi.fn(async () => [{ distro: 'Debian', root: LOCALHOST }]);
+    expect(await create({ readdir, listFallback })()).toEqual([{ distro: 'Debian', root: LOCALHOST }]);
+  });
+
+  it('does not call the fallback when a share can be listed', async () => {
+    const create = exported<CreateLister>('createWslDistroLister');
+    const readdir = vi.fn(async (): Promise<ShareEntry[]> => []);
+    const listFallback = vi.fn(async () => [{ distro: 'Debian', root: LOCALHOST }]);
+    expect(await create({ readdir, listFallback })()).toEqual([]);
+    expect(listFallback).not.toHaveBeenCalled();
   });
 
   it('gives [] within the default bound of at most 2000 ms when the shares hang', async () => {

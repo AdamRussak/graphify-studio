@@ -30,6 +30,9 @@ import {
   resolveSafeWorkspaceFile,
   resolveWorkspaceFsPath,
   resolveWorkspaceIdFsPath,
+  orcaCliJson,
+  orcaWslEnvironment,
+  runGraphifyInWsl,
   runGraphifySync,
   sanitizeNavPayload,
   type WorkspaceIdFsProbe,
@@ -750,7 +753,18 @@ async function syncGraph(
     };
   }
 
-  // An id-derived path is read-only. Never spawn graphify against it.
+  // An id-derived WSL workspace: run graphify inside the distro, never against the UNC path.
+  const distro = wslDistroOf(target);
+  if (distro && target.resolvedFsPath) {
+    const relativeGraphPath = await readGraphPath(orca);
+    orca.log(`Running graphify ${mode} in WSL ${distro}:${target.path}`);
+    const fsGraphFile = resolveGraphFilePath(target.resolvedFsPath, relativeGraphPath);
+    const result = await runGraphifyInWsl(distro, target.path, fsGraphFile, mode);
+    if (!result.ok) return result;
+    return { ...result, summary: await reloadAfterSync(orca, target) };
+  }
+
+  // Any other id-derived path is read-only. Never spawn graphify against it.
   if (target.idDerived) {
     return {
       ok: false,
@@ -778,6 +792,10 @@ async function syncGraph(
     return result;
   }
 
+  return { ...result, summary: await reloadAfterSync(orca, target) };
+}
+
+async function reloadAfterSync(orca: OrcaWorkerApi, target: ListedWorkspace): Promise<GraphSummary> {
   cache.delete(target.id);
   const index = await ensureDiskIndex(orca, target);
   const summary = index.getSummary();
@@ -785,7 +803,97 @@ async function syncGraph(
     publish(orca, summary);
     await updateStatusBar(orca, summary);
   }
-  return { ...result, summary };
+  return summary;
+}
+
+const WSL_HOST_PREFIX = 'runtime:wsl%3A';
+const ORCA_CLI_TARGET = 'orca-cli:';
+
+/** Distro of a WSL workspace the plugin host API can't reach (found through its id). */
+function wslDistroOf(workspace: ListedWorkspace | null | undefined): string | null {
+  if (!workspace?.idDerived || process.platform !== 'win32') return null;
+  if (!workspace.hostId?.startsWith(WSL_HOST_PREFIX)) return null;
+  return decodeURIComponent(workspace.hostId.slice(WSL_HOST_PREFIX.length));
+}
+
+interface OrcaCliScope {
+  /** `--environment <name>` for the WSL runtime. */
+  environment: string[];
+  /** `--worktree id:<workspace id>`. */
+  worktree: string[];
+}
+
+/**
+ * Terminals and agents of a WSL workspace are invisible to the plugin host API
+ * (stablyai/orca#30852), but Orca's CLI reaches them with --environment.
+ */
+async function orcaCliScope(orca: OrcaWorkerApi, workspaceId?: string): Promise<OrcaCliScope | null> {
+  const { workspaces, focused } = await listedWorkspaces(orca);
+  const workspace = workspaceId ? workspaces.find((item) => item.id === workspaceId) : focused;
+  const distro = wslDistroOf(workspace);
+  if (!workspace || !distro) return null;
+  const environment = await orcaWslEnvironment(distro).catch(() => null);
+  if (!environment) return null;
+  return { environment: ['--environment', environment], worktree: ['--worktree', `id:${workspace.id}`] };
+}
+
+interface CliAgent {
+  orcaSessionId?: string;
+  kind?: string;
+  agent?: string | null;
+  state?: string;
+  title?: string | null;
+}
+
+interface CliTerminal {
+  handle?: string;
+  title?: string | null;
+  writable?: boolean;
+}
+
+async function listCliChatTargets(scope: OrcaCliScope): Promise<ChatTarget[]> {
+  const [agents, terminals] = await Promise.all([
+    orcaCliJson<{ agents?: CliAgent[] }>(['agent', 'list', ...scope.worktree, ...scope.environment])
+      .then((result) => result.agents ?? [])
+      .catch(() => [] as CliAgent[]),
+    orcaCliJson<{ terminals?: CliTerminal[] }>(['terminal', 'list', ...scope.worktree, ...scope.environment])
+      .then((result) => result.terminals ?? [])
+      .catch(() => [] as CliTerminal[])
+  ]);
+  const targets: ChatTarget[] = [];
+  for (const agent of [...agents].sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'))) {
+    if (!agent.orcaSessionId) continue;
+    targets.push({
+      id: `${ORCA_CLI_TARGET}agent:${agent.orcaSessionId}`,
+      label: `${agent.agent || 'agent'} (${agent.title || agent.state || 'open'})`,
+      kind: 'agent',
+      agent: agent.agent ?? null,
+      state: agent.state
+    });
+  }
+  for (const terminal of terminals) {
+    if (!terminal.handle || terminal.writable === false) continue;
+    targets.push({ id: `${ORCA_CLI_TARGET}terminal:${terminal.handle}`, label: terminal.title || terminal.handle, kind: 'terminal' });
+  }
+  return targets;
+}
+
+/** Sends through Orca's CLI. Chat agents can only take a submitted message, not a draft. */
+async function sendCliChat(scope: OrcaCliScope, target: ChatTarget, text: string, enter: boolean): Promise<ChatSendResult> {
+  const ref = target.id.slice(ORCA_CLI_TARGET.length);
+  const fail = (error: string): ChatSendResult => ({ ok: false, delivery: 'terminal', targetLabel: target.label, error });
+  try {
+    if (ref.startsWith('agent:')) {
+      if (!enter) return fail('This agent runs in WSL and only takes sent messages. Use Send Now or Copy Context.');
+      await orcaCliJson(['agent', 'send', ref.slice('agent:'.length), text, ...scope.environment]);
+    } else {
+      const args = ['terminal', 'send', '--terminal', ref.slice('terminal:'.length), '--text', text];
+      await orcaCliJson([...args, ...(enter ? ['--enter'] : []), ...scope.environment]);
+    }
+    return { ok: true, delivery: 'terminal', targetLabel: target.label };
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
 }
 
 async function openEditor(orca: OrcaWorkerApi, input: EditorOpenRequest | undefined): Promise<EditorOpenResult> {
@@ -898,6 +1006,8 @@ async function resolveWorkspaceId(orca: OrcaWorkerApi, workspaceId?: string): Pr
 }
 
 async function listChatTargets(orca: OrcaWorkerApi, workspaceId?: string): Promise<ChatTarget[]> {
+  const scope = await orcaCliScope(orca, workspaceId);
+  if (scope) return listCliChatTargets(scope);
   const resolvedId = await resolveWorkspaceId(orca, workspaceId);
   let agents: Array<{
     terminalId: string | null;
@@ -963,6 +1073,11 @@ async function sendChat(orca: OrcaWorkerApi, input: ChatSendRequest | undefined)
       error: request.targetId ? `Unknown target: ${request.targetId}` : 'No chat target available'
     };
   }
+  if (target.id.startsWith(ORCA_CLI_TARGET)) {
+    const scope = await orcaCliScope(orca, request.workspaceId);
+    if (!scope) return { ok: false, delivery: 'terminal', targetLabel: target.label, error: 'WSL workspace is no longer reachable' };
+    return sendCliChat(scope, target, request.text, Boolean(request.enter));
+  }
   try {
     const res = await orca.host.call('terminal.sendText', {
       terminalId: target.id,
@@ -987,6 +1102,21 @@ async function launchAgent(
   const agent = input?.agent ?? '';
   if (!LAUNCHABLE_AGENTS.has(agent)) {
     return { ok: false, error: `Unknown agent: ${agent || 'missing'}` };
+  }
+  const scope = await orcaCliScope(orca, input?.workspaceId);
+  if (scope) {
+    try {
+      const args = ['agent', 'launch', '--agent', agent, ...scope.worktree, '--prompt', input?.prompt ?? ''];
+      const result = await orcaCliJson<{ outcome?: { kind?: string }; receipt?: { detail?: string } }>(
+        [...args, ...scope.environment],
+        60_000
+      );
+      // Orca picks chat or terminal from the user's Chat | CLI setting and says why.
+      orca.log(`Agent launched as ${result?.outcome?.kind ?? 'unknown'}: ${result?.receipt?.detail ?? 'no detail'}`);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
   const workspaceId = await resolveWorkspaceId(orca, input?.workspaceId);
   if (!workspaceId) {

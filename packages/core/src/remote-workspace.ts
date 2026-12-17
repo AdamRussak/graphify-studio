@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileText, resolveWslExe } from './exec.js';
 
 /**
  * Path the worker's `fs` can read for an Orca workspace, or null when that
@@ -114,6 +115,8 @@ export interface WslDistroListerOptions {
   timeoutMs?: number;
   /** How long a listing, including a timed-out empty one, is reused. */
   ttlMs?: number;
+  /** Used when neither share can be listed. Defaults to `wsl.exe --list --quiet`. */
+  listFallback?: () => Promise<WslDistroEntry[]>;
 }
 
 export interface ResolvedWorkspaceIdFs {
@@ -213,6 +216,7 @@ export function createWslDistroLister(
   options?: WslDistroListerOptions
 ): () => Promise<WslDistroEntry[]> {
   const readdir = options?.readdir ?? defaultReaddir;
+  const listFallback = options?.listFallback ?? listDistrosWithWslExe;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_LISTING_TIMEOUT_MS;
   const ttlMs = options?.ttlMs ?? DEFAULT_LISTING_TTL_MS;
   let cached: { at: number; value: WslDistroEntry[] } | null = null;
@@ -221,7 +225,7 @@ export function createWslDistroLister(
   return function listWslDistros(): Promise<WslDistroEntry[]> {
     if (cached && Date.now() - cached.at < ttlMs) return Promise.resolve(cached.value);
     if (inflight) return inflight;
-    inflight = withTimeout(readShares(readdir), timeoutMs, [] as WslDistroEntry[])
+    inflight = withTimeout(readShares(readdir, listFallback), timeoutMs, [] as WslDistroEntry[])
       .then((value) => {
         cached = { at: Date.now(), value };
         return value;
@@ -361,12 +365,28 @@ async function defaultReaddir(root: string): Promise<WslShareEntry[]> {
 }
 
 async function readShares(
-  readdir: (root: string) => Promise<WslShareEntry[]>
+  readdir: (root: string) => Promise<WslShareEntry[]>,
+  listFallback: () => Promise<WslDistroEntry[]>
 ): Promise<WslDistroEntry[]> {
   const primary = await readShare(readdir, WSL_LOCALHOST_ROOT);
   if (primary !== null) return primary;
   const legacy = await readShare(readdir, WSL_LEGACY_ROOT);
-  return legacy ?? [];
+  if (legacy !== null) return legacy;
+  // Node can't list a bare UNC root: readdir of \\wsl.localhost\ resolves to C:\wsl.localhost\.
+  return listFallback();
+}
+
+/** Distro names from `wsl.exe --list --quiet`, all under the \\wsl.localhost\ share. */
+async function listDistrosWithWslExe(): Promise<WslDistroEntry[]> {
+  const wslExe = resolveWslExe();
+  if (!wslExe) return [];
+  const result = await execFileText(wslExe, ['--list', '--quiet'], { timeoutMs: 3000, utf16: true });
+  if (result.error) return [];
+  return result.stdout
+    .split(/\r?\n/)
+    .map((name) => name.trim())
+    .filter(isSafeDistroName)
+    .map((distro) => ({ distro, root: WSL_LOCALHOST_ROOT }));
 }
 
 /** A share that can be read, including an empty one, or null when it failed. */
