@@ -1065,17 +1065,17 @@ var require_unweighted = __commonJS({
         }
       }
       if (!found) return null;
-      var path5 = [];
+      var path6 = [];
       while (neighbor) {
-        path5.unshift(neighbor);
+        path6.unshift(neighbor);
         neighbor = predecessor[neighbor];
       }
-      neighbor = successor[path5[path5.length - 1]];
+      neighbor = successor[path6[path6.length - 1]];
       while (neighbor) {
-        path5.push(neighbor);
+        path6.push(neighbor);
         neighbor = successor[neighbor];
       }
-      return path5.length ? path5 : null;
+      return path6.length ? path6 : null;
     }
     function singleSource(graph, source) {
       if (!isGraph(graph))
@@ -1937,7 +1937,7 @@ var require_astar = __commonJS({
       var entry;
       var dist;
       var parent;
-      var path5;
+      var path6;
       var node;
       var qcost;
       var h;
@@ -1967,14 +1967,14 @@ var require_astar = __commonJS({
         dist = item[3];
         parent = item[4];
         if (curnode === target) {
-          path5 = [curnode];
+          path6 = [curnode];
           node = parent;
           while (node !== null) {
-            path5.push(node);
+            path6.push(node);
             node = explored[node];
           }
-          path5.reverse();
-          return path5;
+          path6.reverse();
+          return path6;
         }
         if (explored.hasOwnProperty(curnode)) {
           if (explored[curnode] === null) continue;
@@ -2008,7 +2008,7 @@ var require_graphology_shortest_path = __commonJS({
 });
 
 // src/mcp.ts
-import path4 from "node:path";
+import path5 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // plugin-version:plugin-version
@@ -7077,26 +7077,26 @@ var GraphIndex = class _GraphIndex {
       const rotated = [...cycle.slice(minIdx), ...cycle.slice(0, minIdx)];
       return rotated.join(" -> ");
     };
-    const dfs = (start, curr, path5, visited) => {
+    const dfs = (start, curr, path6, visited) => {
       if (cycles.length >= top)
         return;
       const neighbors = adj.get(curr);
       if (!neighbors)
         return;
       for (const next of neighbors) {
-        if (next === start && path5.length >= 2) {
-          const key = canonicalKey(path5);
+        if (next === start && path6.length >= 2) {
+          const key = canonicalKey(path6);
           if (!seenKeys.has(key)) {
             seenKeys.add(key);
-            cycles.push({ files: [...path5, start], length: path5.length });
+            cycles.push({ files: [...path6, start], length: path6.length });
           }
           continue;
         }
-        if (!visited.has(next) && next > start && path5.length < maxLength) {
+        if (!visited.has(next) && next > start && path6.length < maxLength) {
           visited.add(next);
-          path5.push(next);
-          dfs(start, next, path5, visited);
-          path5.pop();
+          path6.push(next);
+          dfs(start, next, path6, visited);
+          path6.pop();
           visited.delete(next);
         }
       }
@@ -7924,6 +7924,10 @@ function readNavSignal(filePath = NAV_BRIDGE_FILE) {
   }
 }
 
+// ../../packages/core/dist/remote-workspace.js
+import fs4 from "node:fs";
+import path4 from "node:path";
+
 // src/mcp.ts
 var PROTOCOL_VERSION = "2024-11-05";
 var SERVER_INFO = { name: "graphify-studio", version: PLUGIN_VERSION };
@@ -8028,10 +8032,10 @@ function optionalString(args, key) {
 }
 function repoDir(args) {
   const given = optionalString(args, "repoPath");
-  return path4.resolve(given ?? process.cwd());
+  return path5.resolve(given ?? process.cwd());
 }
 function loadIndex(dir) {
-  const name = path4.basename(dir) || dir;
+  const name = path5.basename(dir) || dir;
   return GraphIndex.fromDirectory(dir, dir, name);
 }
 function resolveNode(index, query) {
@@ -8280,7 +8284,7 @@ function runningAsCli() {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
-    return import.meta.url === pathToFileURL(path4.resolve(entry)).href;
+    return import.meta.url === pathToFileURL(path5.resolve(entry)).href;
   } catch {
     return false;
   }
