@@ -21,7 +21,7 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 /** @type {Map<string, { child: import('node:child_process').ChildProcess, staged: string[] }>} */
 const hosts = new Map();
-/** @type {Map<string, { project: string }>} */
+/** @type {Map<string, { project: string, composeEnv: NodeJS.ProcessEnv }>} */
 const remotes = new Map();
 
 class HarnessError extends Error {
@@ -93,7 +93,8 @@ function exec(file, args, opts = {}) {
           return;
         }
         resolve({
-          exitCode: error ? (typeof error.status === 'number' ? error.status : 1) : 0,
+          // execFile reports the numeric status on error.code. error.status is undefined.
+          exitCode: error ? (typeof error.code === 'number' ? error.code : 1) : 0,
           stdout: String(stdout ?? ''),
           stderr: String(stderr ?? ''),
         });
@@ -154,36 +155,67 @@ async function orca(host, args, { allowExit = [0], timeout = 120_000 } = {}) {
   return { exitCode: result.exitCode, payload };
 }
 
+function killChildGroup(child) {
+  if (!child?.pid) return;
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+}
+
 function stopChild(child) {
-  if (!child || child.exitCode != null) return Promise.resolve();
+  // A signaled child can keep exitCode null while signalCode is set. Waiting
+  // on a later 'exit' event then never settles, and teardown never reaches
+  // the rest of the handles.
+  if (!child || child.exitCode != null || child.signalCode != null) return Promise.resolve();
   return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // already gone
-        }
-      }
-    }, 5_000);
-    child.once('exit', () => {
-      clearTimeout(timer);
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
       resolve();
-    });
+    };
+    const killTimer = setTimeout(() => {
+      killChildGroup(child);
+      finish();
+    }, 5_000);
+    child.once('exit', finish);
+    child.once('error', finish);
     try {
       process.kill(-child.pid, 'SIGTERM');
     } catch {
       try {
         child.kill('SIGTERM');
       } catch {
-        clearTimeout(timer);
-        resolve();
+        finish();
       }
     }
   });
 }
+
+function killRegisteredHosts() {
+  for (const { child } of hosts.values()) {
+    if (!child || child.exitCode != null || child.signalCode != null) continue;
+    killChildGroup(child);
+  }
+}
+
+// Detached serve survives the test process. Kill only hosts this module spawned.
+process.on('exit', killRegisteredHosts);
+process.on('SIGINT', () => {
+  killRegisteredHosts();
+  process.exit(130);
+});
+process.on('SIGTERM', () => {
+  killRegisteredHosts();
+  process.exit(143);
+});
 
 async function waitForHostReady(child, readStdout, port) {
   const deadline = Date.now() + HOST_READY_MS;
@@ -213,6 +245,9 @@ async function startHostOnPort(bin, port) {
     { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
   );
   hosts.set(dataDir, { child, staged: [] });
+  child.on('error', () => {
+    // spawn failures also reject waitForHostReady via the exit path
+  });
   let stdout = '';
   child.stdout.on('data', (chunk) => {
     stdout += chunk;
@@ -245,12 +280,15 @@ export async function startHost(opts = {}) {
   throw lastError;
 }
 
-function readOrcaVersion() {
+function readOrcaPin() {
   const pin = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
   if (typeof pin.version !== 'string' || !/^\d+\.\d+\.\d+/.test(pin.version)) {
     throw new HarnessError(`invalid Orca version pin in ${versionFile}`);
   }
-  return pin.version;
+  if (typeof pin.serverSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(pin.serverSha256)) {
+    throw new HarnessError(`invalid serverSha256 pin in ${versionFile}`);
+  }
+  return pin;
 }
 
 function composeArgs(project, ...rest) {
@@ -278,11 +316,11 @@ async function waitForPairing(containerId, port) {
       return url;
     }
     if (state.startsWith('exited') || state.startsWith('dead')) {
-      throw new HarnessError(`remote runtime ${state}\n${logs.slice(-1500)}`);
+      throw new HarnessError(`remote runtime ${state}\n${redact(logs).slice(-1500)}`);
     }
     await sleep(500);
   }
-  throw new HarnessError(`remote runtime did not become ready\n${logs.slice(-1500)}`);
+  throw new HarnessError(`remote runtime did not become ready\n${redact(logs).slice(-1500)}`);
 }
 
 export async function startRemoteRuntime(opts) {
@@ -293,34 +331,44 @@ export async function startRemoteRuntime(opts) {
     throw new HarnessError(`${REMOTE_REPO} exists on this machine; the remote fixture must be absent on the runner`);
   }
   const port = await allocatePort();
-  const version = readOrcaVersion();
+  const pin = readOrcaPin();
   const project = `graphifye2e${crypto.randomBytes(4).toString('hex')}`;
   const composeEnv = {
     ...process.env,
-    ORCA_VERSION: version,
+    ORCA_VERSION: pin.version,
     ORCA_PORT: String(port),
+    SERVER_SHA256: pin.serverSha256,
     WITH_GRAPH: opts.withGraph ? 'true' : 'false',
   };
-  const up = await exec('docker', composeArgs(project, 'up', '-d', '--build'), {
-    env: composeEnv,
-    timeout: 8 * 60_000,
-  });
-  if (up.exitCode !== 0) {
-    await exec('docker', composeArgs(project, 'down', '--remove-orphans', '-v'), { timeout: 60_000 }).catch(() => {});
-    throw new HarnessError(`docker compose up failed\n${up.stderr.slice(-2000)}\n${up.stdout.slice(-500)}`);
-  }
-  const listed = await exec('docker', composeArgs(project, 'ps', '-q', 'remote-runtime'), { env: composeEnv });
-  const containerId = listed.stdout.trim();
-  if (!containerId) {
-    await exec('docker', composeArgs(project, 'down', '--remove-orphans', '-v'), { timeout: 60_000 }).catch(() => {});
-    throw new HarnessError('docker compose did not report a remote-runtime container');
-  }
-  remotes.set(containerId, { project });
+  // Registered before `up` so a timeout or a non-zero build still has the env
+  // compose.yml requires for `down` (ORCA_VERSION, ORCA_PORT, SERVER_SHA256).
+  const record = { project, composeEnv };
+  remotes.set(project, record);
+  let containerId = '';
   try {
+    const up = await exec('docker', composeArgs(project, 'up', '-d', '--build'), {
+      env: composeEnv,
+      timeout: 8 * 60_000,
+    });
+    if (up.exitCode !== 0) {
+      throw new HarnessError(
+        `docker compose up failed\n${redact(up.stderr).slice(-2000)}\n${redact(up.stdout).slice(-500)}`
+      );
+    }
+    const listed = await exec('docker', composeArgs(project, 'ps', '-q', 'remote-runtime'), { env: composeEnv });
+    containerId = listed.stdout.trim();
+    if (!containerId) {
+      throw new HarnessError('docker compose did not report a remote-runtime container');
+    }
+    remotes.set(containerId, record);
     const pairingCode = await waitForPairing(containerId, port);
     return { containerId, port, pairingCode, repoPath: REMOTE_REPO };
   } catch (error) {
-    await teardownRemote({ containerId }).catch(() => {});
+    const cleanupError = await releaseRemote(record, containerId);
+    if (cleanupError) {
+      const primary = error instanceof Error ? error : new HarnessError(String(error));
+      throw new AggregateError([primary, cleanupError], redact(`${primary.message}; ${cleanupError.message}`));
+    }
     throw error;
   }
 }
@@ -340,17 +388,18 @@ export async function pairRemote(host, remote, name) {
   return { environmentId: environment.id, name: environment.name ?? name };
 }
 
-function workspaceIdFromRow(row) {
-  // worktree list `id` is `<repoId>::<path>`. The plugin's workspace.list id,
-  // which graph.summary echoes, is `identity:` plus identity.key
-  // (`identity:wt2:local:<uuid>` on this host). Passing the `::` id makes
-  // resolveIndex miss the row and answer with the focused workspace instead.
+function workspaceIdsFromRow(row) {
+  // The two forms are not interchangeable. `id` is `<repoId>::<path>`.
+  // The plugin lists `identity:` plus identity.key. Never substitute one for the other.
+  const workspaceId = row?.id;
   const key = row?.identity?.key;
-  if (typeof key === 'string' && key.length > 0) {
-    return key.startsWith('identity:') ? key : `identity:${key}`;
+  if (typeof workspaceId !== 'string' || !workspaceId.includes('::')) {
+    throw new HarnessError('worktree list row did not include a <repoId>::<path> workspace id');
   }
-  if (typeof row?.id === 'string' && row.id.length > 0) return row.id;
-  throw new HarnessError('worktree list row did not include a workspace id');
+  if (typeof key !== 'string' || key.length === 0 || key.startsWith('identity:')) {
+    throw new HarnessError('worktree list row did not include an identity key');
+  }
+  return { workspaceId, listedWorkspaceId: `identity:${key}` };
 }
 
 async function waitForWorkspace(host, repoId, environment) {
@@ -363,7 +412,7 @@ async function waitForWorkspace(host, repoId, environment) {
     const rows = listed.payload?.result?.worktrees;
     if (listed.exitCode === 0 && Array.isArray(rows) && rows.length > 0) {
       const main = rows.find((row) => row.isMainWorktree) ?? rows[0];
-      return workspaceIdFromRow(main);
+      return workspaceIdsFromRow(main);
     }
     lastDetail = listed.payload?.error?.message || lastDetail;
     await sleep(400);
@@ -379,8 +428,8 @@ export async function addRepo(host, opts) {
   if (typeof repoId !== 'string' || repoId.length === 0) {
     throw new HarnessError('repo add did not return a repo id');
   }
-  const workspaceId = await waitForWorkspace(host, repoId, opts.environment);
-  return { repoId, workspaceId };
+  const ids = await waitForWorkspace(host, repoId, opts.environment);
+  return { repoId, workspaceId: ids.workspaceId, listedWorkspaceId: ids.listedWorkspaceId };
 }
 
 function errorCode(result) {
@@ -414,14 +463,13 @@ function fingerprintOf(payload) {
 }
 
 async function loadOnce(host, dir) {
-  // Exit 3 is approval_required. Some builds report that same payload with exit 1.
-  const first = await orca(host, ['plugin', 'dev', 'load', dir, '--json'], { allowExit: [0, 1, 2, 3] });
+  const first = await orca(host, ['plugin', 'dev', 'load', dir, '--json'], { allowExit: [0, 2, 3] });
   if (isInvalid(first)) return { invalid: true };
   if (isReady(first)) return { pluginKey: first.payload.result.pluginKey };
   if (isApproval(first)) {
     const fingerprint = fingerprintOf(first.payload);
     const second = await orca(host, ['plugin', 'dev', 'load', dir, '--json', '--approve', fingerprint], {
-      allowExit: [0, 1, 2, 3],
+      allowExit: [0, 2, 3],
     });
     if (isInvalid(second)) return { invalid: true };
     if (isReady(second)) return { pluginKey: second.payload.result.pluginKey };
@@ -481,17 +529,62 @@ async function teardownHost(handle) {
   await fs.promises.rm(handle.dataDir, { recursive: true, force: true });
 }
 
+async function composeDown(record) {
+  const down = await exec('docker', composeArgs(record.project, 'down', '--remove-orphans', '-v'), {
+    env: record.composeEnv,
+    timeout: 60_000,
+  });
+  if (down.exitCode !== 0) {
+    throw new HarnessError(
+      `docker compose down failed for ${record.project} (${down.exitCode})\n${redact(down.stderr).slice(-1500)}`
+    );
+  }
+}
+
+async function releaseRemote(record, containerId) {
+  remotes.delete(record.project);
+  if (containerId) remotes.delete(containerId);
+  /** @type {Error[]} */
+  const errors = [];
+  try {
+    await composeDown(record);
+  } catch (error) {
+    errors.push(error instanceof Error ? error : new HarnessError(String(error)));
+  }
+  if (containerId) {
+    let removed;
+    try {
+      removed = await exec('docker', ['rm', '-f', containerId], { timeout: 30_000 });
+    } catch (error) {
+      errors.push(error instanceof Error ? error : new HarnessError(String(error)));
+      removed = null;
+    }
+    if (removed) {
+      const detail = `${removed.stderr}\n${removed.stdout}`;
+      if (removed.exitCode !== 0 && !/no such container/i.test(detail)) {
+        errors.push(new HarnessError(`docker rm failed for ${containerId}: ${redact(detail).slice(-500)}`));
+      }
+    }
+  }
+  if (errors.length === 1) return errors[0];
+  if (errors.length > 1) {
+    return new AggregateError(errors, redact(errors.map((error) => error.message).join('; ')));
+  }
+  return null;
+}
+
 async function teardownRemote(handle) {
-  const meta = remotes.get(handle.containerId);
-  remotes.delete(handle.containerId);
-  if (meta) {
-    await exec('docker', composeArgs(meta.project, 'down', '--remove-orphans', '-v'), { timeout: 60_000 });
+  const containerId = typeof handle.containerId === 'string' ? handle.containerId : '';
+  const record = (containerId && remotes.get(containerId)) || remotes.get(handle.project);
+  const failure = record ? await releaseRemote(record, containerId) : null;
+  if (!record && containerId) {
+    const removed = await exec('docker', ['rm', '-f', containerId], { timeout: 30_000 });
+    const detail = `${removed.stderr}\n${removed.stdout}`;
+    if (removed.exitCode !== 0 && !/no such container/i.test(detail)) {
+      throw new HarnessError(`docker rm failed for ${containerId}: ${redact(detail).slice(-500)}`);
+    }
   }
-  const removed = await exec('docker', ['rm', '-f', handle.containerId], { timeout: 30_000 });
-  const detail = `${removed.stderr}\n${removed.stdout}`;
-  if (removed.exitCode !== 0 && !/no such container/i.test(detail)) {
-    throw new HarnessError(`docker rm failed for ${handle.containerId}: ${detail.slice(-500)}`);
-  }
+  if (failure) throw failure;
 }
 
 function isRemoteHandle(handle) {
@@ -503,16 +596,15 @@ function isHostHandle(handle) {
 }
 
 export async function teardown(...handles) {
-  const errors = [];
-  for (const handle of handles) {
-    if (!handle) continue;
-    try {
+  const results = await Promise.allSettled(
+    handles.filter(Boolean).map(async (handle) => {
       if (isRemoteHandle(handle)) await teardownRemote(handle);
       else if (isHostHandle(handle)) await teardownHost(handle);
-    } catch (error) {
-      errors.push(error instanceof Error ? error : new HarnessError(String(error)));
-    }
-  }
+    })
+  );
+  const errors = results
+    .filter((result) => result.status === 'rejected')
+    .map((result) => (result.reason instanceof Error ? result.reason : new HarnessError(String(result.reason))));
   if (errors.length === 1) throw errors[0];
   if (errors.length > 1) {
     throw new AggregateError(errors, redact(errors.map((error) => error.message).join('; ')));

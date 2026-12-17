@@ -52,10 +52,7 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      # TODO(T7): remove continue-on-error once nightly.yml lands. This
-      # workflow now has e2e-orca-host; the nightly contract stays red until T7.
       - name: Run CI contract tests
-        continue-on-error: true
         run: npm run test:ci
 
       - name: Run actionlint
@@ -177,7 +174,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/e2e-orca-host"
-          npm run test:e2e:host 2>&1 | tee "${RUNNER_TEMP}/e2e-orca-host/raw.log"
+          # Filter before tee so the job log is redacted, not only the artifact.
+          npm run test:e2e:host 2>&1 | sed -E \
+            -e 's#orca://pair\?[^[:space:]"'"'"']+#orca://pair?[redacted]#g' \
+            -e 's#orca%3A%2F%2Fpair%3F[^[:space:]"'"'"'&]+#orca%3A%2F%2Fpair%3F[redacted]#g' \
+            -e 's#--approve[[:space:]]+ap1-[0-9a-fA-F]+#--approve [redacted]#g' \
+            -e 's#Fingerprint:[[:space:]]*[^[:space:]]+#Fingerprint: [redacted]#g' \
+            -e 's#ap1-[0-9a-fA-F]+#[redacted]#g' \
+            | tee "${RUNNER_TEMP}/e2e-orca-host/raw.log"
 
       - name: Sanitize e2e logs
         if: always()

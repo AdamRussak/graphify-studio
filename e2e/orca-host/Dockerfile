@@ -2,17 +2,21 @@
 # image at /home/dev/repo, which the runner must not have.
 # linux/amd64 matches orca-server-linux-x64.tar.gz. On Apple Silicon, Docker
 # runs that image under emulation; an arm64 rootfs cannot load the x64 binary.
-FROM --platform=linux/amd64 debian:bookworm-slim
+# linux/amd64 manifest for debian:bookworm-slim (index digest differs by platform).
+FROM --platform=linux/amd64 debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 
 ARG ORCA_VERSION=1.4.312
+ARG SERVER_SHA256
 
-RUN apt-get update \
+RUN test -n "$SERVER_SHA256" \
+  && apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates curl tar git bsdutils \
   && rm -rf /var/lib/apt/lists/* \
   && curl --retry 3 --fail -fsSL -o /tmp/orca-server-sha256sums.txt \
     "https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-server-sha256sums.txt" \
   && curl --retry 3 --fail -fsSL -o /tmp/orca-server-linux-x64.tar.gz \
     "https://github.com/stablyai/orca/releases/download/v${ORCA_VERSION}/orca-server-linux-x64.tar.gz" \
+  && echo "${SERVER_SHA256}  /tmp/orca-server-linux-x64.tar.gz" | sha256sum -c - \
   && awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 "  /tmp/orca-server-linux-x64.tar.gz" }' \
     /tmp/orca-server-sha256sums.txt | sha256sum -c - \
   && mkdir -p /opt/orca \
