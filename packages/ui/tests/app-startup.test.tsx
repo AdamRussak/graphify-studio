@@ -44,13 +44,15 @@ describe('App startup workspace', () => {
   });
 
   /** Starts App on a host that answers like the Orca worker: no id means the focused workspace. */
-  async function start(options: { listed: string[]; focused: string; document?: string }) {
+  async function start(options: { listed: string[]; focused: string; focusedName?: string; document?: string }) {
     const dev = createDevBridge(options.document ? 'editor' : 'panel');
     const base = await dev.request('graph.summary', {});
-    const summaryOf = (id = options.focused): GraphSummary =>
-      options.listed.includes(id)
-        ? { ...base, workspaceId: id, workspaceName: id }
-        : { ...base, workspaceId: id, workspaceName: id, loaded: false, error: RUNTIME_MESSAGE };
+    const summaryOf = (id = options.focused): GraphSummary => {
+      const workspaceName = id === options.focused ? options.focusedName ?? id : id;
+      return options.listed.includes(id)
+        ? { ...base, workspaceId: id, workspaceName }
+        : { ...base, workspaceId: id, workspaceName, loaded: false, error: RUNTIME_MESSAGE };
+    };
     const bridge: HostBridge = {
       ...dev,
       capabilities: { ...dev.capabilities, workspaceSwitch: true },
@@ -111,5 +113,38 @@ describe('App startup workspace', () => {
     expect(requests.filter((request) => request.method === 'graph.summary')).toMatchObject([
       { workspaceId: 'focused-ws', rawGraphText: text }
     ]);
+  });
+
+  // Workspace selector. When the active workspace is not in workspaces.list, a <select> silently shows
+  // its first option instead, and picking that option fires no change event.
+  // Contract: an unlisted active workspace gets its own option, labelled with summary.workspaceName.
+
+  const selector = () => container.querySelector<HTMLSelectElement>('select[aria-label="Workspace"]')!;
+
+  it('shows the unlisted active workspace as the selected option, labelled with the name the host answered with', async () => {
+    await start({ listed: ['local-ws'], focused: 'wsl-ws', focusedName: 'WSL repo' });
+    expect(
+      { value: selector().value, label: selector().selectedOptions[0]?.textContent },
+      'the selector must show the active workspace, not the first listed one'
+    ).toEqual({ value: 'wsl-ws', label: 'WSL repo' });
+    expect([...selector().options].map((option) => option.value).sort()).toEqual(['local-ws', 'wsl-ws']);
+  });
+
+  it('can switch from the unlisted active workspace to a listed one', async () => {
+    await start({ listed: ['local-ws'], focused: 'wsl-ws', focusedName: 'WSL repo' });
+    expect(selector().value, 'a user cannot pick "local-ws" while it already looks selected').not.toBe('local-ws');
+    await act(async () => {
+      selector().value = 'local-ws';
+      selector().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(idsSentTo('graph.summary').at(-1), 'switching must name the picked workspace').toBe('local-ws');
+    expect(selector().value).toBe('local-ws');
+    expect(container.textContent).not.toContain(RUNTIME_MESSAGE);
+  });
+
+  it('adds no extra option when the active workspace is listed', async () => {
+    await start({ listed: ['focused-ws', 'other-ws'], focused: 'focused-ws', focusedName: 'Focused repo' });
+    expect(selector().value).toBe('focused-ws');
+    expect([...selector().options].map((option) => option.value)).toEqual(['focused-ws', 'other-ws']);
   });
 });
