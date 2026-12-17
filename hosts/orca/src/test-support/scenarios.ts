@@ -52,6 +52,8 @@ export const ONE_NODE_GRAPH = {
 export const LOCAL_ID = 'local-ws';
 export const SSH_ID = 'ssh-ws';
 export const MISSING_ID = 'not-listed-ws';
+/** displayName of the focused workspace in workspace.readContext. */
+export const FOCUSED_NAME = 'repo';
 export const DERIVED_REPO_ID = '6f1c2a9e-1111-4c1b-9b7a-2f0d5e3c4a10';
 export const DERIVED_PATH = '/home/nagel/Projects_WSL/repo';
 /** Orca 1.4.287+ gives a WSL workspace the id `<repoId>::<absolute POSIX path>`. */
@@ -83,6 +85,8 @@ type Distros = Record<string, object | null>;
 export interface ScenarioOptions {
   /** Id that workspace.readContext names as focused. */
   focusedId?: string;
+  /** Makes workspace.readContext return null: no workspace is focused. */
+  noFocus?: boolean;
   /** Graph in `localDir`, or null for none. */
   localGraph?: object | null;
   /** Rows for workspace.list. */
@@ -101,7 +105,7 @@ export function workspaceRow(id: string, workspacePath: string, hostId: string):
   return { id, kind: 'worktree', name: 'repo', path: workspacePath, branch: 'main', hostId };
 }
 
-export function derivedProject(hostId: string): unknown {
+export function derivedProject(hostId: string | null): unknown {
   return { id: DERIVED_REPO_ID, name: 'repo', kind: 'git', hostId, path: DERIVED_PATH };
 }
 
@@ -174,12 +178,15 @@ export function buildScenario(id: ScenarioId, opts: ScenarioOptions = {}) {
   if (config.legacyDistros) writeDistros(legacyRoot, config.legacyDistros);
 
   const results = {
-    'workspace.readContext': () => ({
-      workspaceId: config.focusedId ?? DERIVED_ID,
-      branch: 'main',
-      displayName: 'repo',
-      terminals: []
-    }),
+    'workspace.readContext': () =>
+      config.noFocus
+        ? null
+        : {
+            workspaceId: config.focusedId ?? DERIVED_ID,
+            branch: 'main',
+            displayName: FOCUSED_NAME,
+            terminals: []
+          },
     'workspace.list': () => ({ workspaces: config.workspaces?.(localDir) ?? [], truncated: false }),
     'project.list': () => {
       if (config.projectListFails) throw new Error('project.list failed');

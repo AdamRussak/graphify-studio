@@ -10,6 +10,7 @@ import * as worker from '../dist/worker.mjs';
 import {
   DERIVED_ID,
   DERIVED_REPO_ID,
+  FOCUSED_NAME,
   LOCAL_ID,
   MISSING_ID,
   ONE_NODE_GRAPH,
@@ -19,7 +20,8 @@ import {
   buildScenario,
   derivedProject,
   workspaceRow,
-  type Scenario
+  type Scenario,
+  type ScenarioOptions
 } from './test-support/scenarios';
 
 test('graphify studio worker serves the graph RPC surface', async () => {
@@ -963,6 +965,177 @@ test('S7m: graph.sync for an unlisted workspaceId fails and does not run graphif
     assert.ok(sync.error);
     assert.equal(sync.summary, undefined);
     assert.equal(scenario.graphifyRan(), false, 'graphify must not be spawned in another workspace');
+  });
+});
+
+// S7m messages: what an explicit, unlisted workspaceId is told. In order:
+//   1. it is the focused workspace:  the runtime message, named after the focused workspace;
+//   2. it is known to be remote:     "Workspace <id> is in a remote runtime ...";
+//   3. anything else:                "Workspace <id> is not open in this Orca window."
+// A `<repoId>::<posix path>` id alone proves nothing: local worktrees on macOS and Linux have it too.
+// summary, reload and sync must all give the same message.
+
+const FOCUSED_RUNTIME_MESSAGE =
+  'The focused workspace is open in a remote runtime (WSL or SSH) that this worker cannot reach.';
+const remoteMessage = (id: string) =>
+  `Workspace ${id} is in a remote runtime (WSL or SSH) that this worker cannot reach.`;
+const notOpenMessage = (id: string) => `Workspace ${id} is not open in this Orca window.`;
+
+async function expectUnlisted(options: ScenarioOptions, workspaceId: string, message: string): Promise<void> {
+  const scenario = buildScenario('S7m', options);
+  await runScenario(scenario, async (mounted) => {
+    const summary = await mounted.request('graph.summary', { workspaceId });
+    const reload = await mounted.request('graph.reload', { workspaceId });
+    const sync = await mounted.request('graph.sync', { workspaceId, mode: 'update' });
+    assert.deepEqual(
+      {
+        summary: { id: summary.workspaceId, loaded: summary.loaded, error: summary.error },
+        reload: { id: reload.workspaceId, loaded: reload.loaded, error: reload.error },
+        sync: { ok: sync.ok, error: sync.error }
+      },
+      {
+        summary: { id: workspaceId, loaded: false, error: message },
+        reload: { id: workspaceId, loaded: false, error: message },
+        sync: { ok: false, error: message }
+      },
+      `wrong answer for the unlisted "${workspaceId}"`
+    );
+    if (message === FOCUSED_RUNTIME_MESSAGE) {
+      assert.equal(summary.workspaceName, FOCUSED_NAME, 'summary must carry the focused workspace name');
+      assert.equal(reload.workspaceName, FOCUSED_NAME, 'reload must carry the focused workspace name');
+    }
+    assert.equal(scenario.graphifyRan(), false, 'graphify must not be spawned for an unlisted workspace');
+  });
+}
+
+const onPlatform = (platform: NodeJS.Platform): ScenarioOptions => ({ probe: { platform } });
+
+test('S7m: an opaque unlisted id is "not open in this Orca window"', async () => {
+  await expectUnlisted(onPlatform('linux'), MISSING_ID, notOpenMessage(MISSING_ID));
+});
+
+test('S7m: an unlisted id is judged by itself, not by the focused workspace being remote', async () => {
+  await expectUnlisted(
+    { ...onPlatform('linux'), focusedId: 'wsl-ws', workspaces: () => [] },
+    MISSING_ID,
+    notOpenMessage(MISSING_ID)
+  );
+});
+
+test('S7m: a closed local worktree (`<repoId>::<posix path>` id) is not called remote on a POSIX host', async () => {
+  for (const projects of [[], [derivedProject('local')], [derivedProject(null)], [derivedProject('')]]) {
+    await expectUnlisted({ ...onPlatform('linux'), projects }, DERIVED_ID, notOpenMessage(DERIVED_ID));
+  }
+});
+
+test('S7m: on win32 a project hostId of "local" or a Windows path means the id is not remote', async () => {
+  await expectUnlisted(
+    { ...onPlatform('win32'), projects: [derivedProject('local')] },
+    DERIVED_ID,
+    notOpenMessage(DERIVED_ID)
+  );
+  const windowsId = `${DERIVED_REPO_ID}::C:\\code\\repo`;
+  await expectUnlisted(onPlatform('win32'), windowsId, notOpenMessage(windowsId));
+});
+
+test('S7m: an unlisted id with an ssh: or runtime: prefix is in a remote runtime', async () => {
+  for (const id of ['ssh:devbox', 'runtime:wsl%3Adebian']) {
+    await expectUnlisted(onPlatform('linux'), id, remoteMessage(id));
+  }
+});
+
+test('S7m: an unlisted id whose project row has a remote hostId is in a remote runtime', async () => {
+  for (const hostId of ['ssh:devbox', 'runtime:wsl%3Adebian']) {
+    await expectUnlisted(
+      { ...onPlatform('linux'), projects: [derivedProject(hostId)] },
+      DERIVED_ID,
+      remoteMessage(DERIVED_ID)
+    );
+  }
+});
+
+test('S7m: on win32 an unlisted POSIX-path id with no host information is in a remote runtime', async () => {
+  for (const options of [{ projects: [] }, { projectListFails: true }]) {
+    await expectUnlisted({ ...onPlatform('win32'), ...options }, DERIVED_ID, remoteMessage(DERIVED_ID));
+  }
+});
+
+test('S7m: the focused unlisted workspace keeps the runtime message when its opaque id is sent back', async () => {
+  // The panel does this on Refresh: it stores summary.workspaceId and sends it as an explicit id.
+  await expectUnlisted(
+    { ...onPlatform('linux'), focusedId: 'wsl-ws', workspaces: () => [] },
+    'wsl-ws',
+    FOCUSED_RUNTIME_MESSAGE
+  );
+});
+
+test('S7m: being the focused workspace wins over a remote project hostId', async () => {
+  const projects = [derivedProject('ssh:devbox')];
+  // Once with nothing listed, once next to a listed local workspace that has a graph.
+  for (const options of [{ workspaces: () => [] }, {}]) {
+    await expectUnlisted(
+      { ...onPlatform('linux'), focusedId: DERIVED_ID, projects, ...options },
+      DERIVED_ID,
+      FOCUSED_RUNTIME_MESSAGE
+    );
+  }
+});
+
+// The worker names a missing workspace "none". The panel stores that and sends it back as an explicit
+// id, so "none" must behave exactly like a request without a workspaceId.
+
+test('S7m: the "none" sentinel with nothing open says that no workspace is open', async () => {
+  await runScenario(buildScenario('S7m', { noFocus: true, workspaces: () => [] }), async (mounted) => {
+    const initial = await mounted.request('graph.summary', {});
+    assert.equal(initial.workspaceId, 'none', 'precondition: this is the id the panel stores');
+    for (const input of [{}, { workspaceId: 'none' }]) {
+      const summary = await mounted.request('graph.summary', input);
+      const reload = await mounted.request('graph.reload', input);
+      const sync = await mounted.request('graph.sync', { ...input, mode: 'update' });
+      assert.deepEqual(
+        { summary: summary.error, reload: reload.error, sync: sync.error },
+        {
+          summary: 'No workspace is open',
+          reload: 'No workspace is open',
+          sync: 'No workspace is open to scan.'
+        },
+        `input ${JSON.stringify(input)}`
+      );
+    }
+  });
+});
+
+test('S7m: the "none" sentinel with an unlisted focused workspace gives its runtime message', async () => {
+  const scenario = buildScenario('S7m', { focusedId: 'wsl-ws', workspaces: () => [] });
+  await runScenario(scenario, async (mounted) => {
+    const summary = await mounted.request('graph.summary', { workspaceId: 'none' });
+    const reload = await mounted.request('graph.reload', { workspaceId: 'none' });
+    const sync = await mounted.request('graph.sync', { workspaceId: 'none', mode: 'update' });
+    assert.deepEqual(
+      { summary: summary.error, reload: reload.error, sync: sync.error },
+      { summary: FOCUSED_RUNTIME_MESSAGE, reload: FOCUSED_RUNTIME_MESSAGE, sync: FOCUSED_RUNTIME_MESSAGE }
+    );
+  });
+});
+
+for (const method of ['graph.summary', 'graph.reload'] as const) {
+  test(`S7m: ${method} with the "none" sentinel loads the workspace opened since`, async () => {
+    await runScenario(buildScenario('S7m'), async (mounted) => {
+      const summary = await mounted.request(method, { workspaceId: 'none' });
+      assert.equal(summary.loaded, true, summary.error ?? 'expected the focused graph to load');
+      assert.equal(summary.workspaceId, LOCAL_ID);
+      assert.equal(summary.stats.nodes, 3);
+    });
+  });
+}
+
+test('S7m: graph.sync with the "none" sentinel scans the workspace opened since', async () => {
+  const scenario = buildScenario('S7m');
+  await runScenario(scenario, async (mounted) => {
+    const sync = await mounted.request('graph.sync', { workspaceId: 'none', mode: 'update' });
+    assert.equal(sync.ok, true, sync.error ?? 'expected the focused workspace to be scanned');
+    assert.equal(sync.summary?.workspaceId, LOCAL_ID);
+    assert.equal(scenario.graphifyRan(), true);
   });
 });
 
