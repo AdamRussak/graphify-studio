@@ -27,7 +27,7 @@ function textDoc(text: string, version = 1) {
 }
 
 describe('orcaBridge editor document (issue #3)', () => {
-  it('resolves getInitialDocument from onDidChange when document.get() first returns empty content', async () => {
+  it('S8: resolves getInitialDocument from onDidChange when document.get() first returns empty content', async () => {
     let docHandler: DocHandler | undefined;
     const orca = {
       plugin: { request: vi.fn().mockResolvedValue(null), on: vi.fn(() => () => {}) },
@@ -50,7 +50,7 @@ describe('orcaBridge editor document (issue #3)', () => {
     expect(result).toBe(GRAPH_TEXT);
   });
 
-  it('resolves getInitialDocument from onDidChange when document.get() rejects', async () => {
+  it('S8: resolves getInitialDocument from onDidChange when document.get() rejects', async () => {
     let docHandler: DocHandler | undefined;
     const orca = {
       plugin: { request: vi.fn().mockResolvedValue(null), on: vi.fn(() => () => {}) },
@@ -78,7 +78,7 @@ describe('orcaBridge editor document timeout (issue #3 review)', () => {
     vi.useRealTimers();
   });
 
-  it('resolves null after a bounded wait and disposes its listener when no document text ever arrives', async () => {
+  it('S8: resolves null after a bounded wait and disposes its listener when no document text ever arrives', async () => {
     vi.useFakeTimers();
     let docHandler: DocHandler | undefined;
     const dispose = vi.fn();
@@ -173,14 +173,14 @@ describe('App on the editor surface (issue #3)', () => {
     });
   }
 
-  it('loads the opened document via rawGraphText', async () => {
+  it('S8: loads the opened document via rawGraphText', async () => {
     const { bridge, summaryCalls } = await fakeEditorBridge(GRAPH_TEXT);
     await mount(bridge);
     expect(summaryCalls.length).toBeGreaterThan(0);
     expect(summaryCalls[0]?.rawGraphText).toBe(GRAPH_TEXT);
   });
 
-  it('never falls back to the workspace lookup when the document has not arrived', async () => {
+  it('S8: never falls back to the workspace lookup when the document has not arrived', async () => {
     const { bridge, summaryCalls } = await fakeEditorBridge(null);
     await mount(bridge);
     const workspaceLookups = summaryCalls.filter((input) => typeof input.rawGraphText !== 'string');
