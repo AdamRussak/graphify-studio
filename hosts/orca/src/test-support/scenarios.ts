@@ -63,7 +63,7 @@ export const WSL_LEGACY_SHARE = '\\\\wsl$\\';
 export interface WslProbe {
   platform?: NodeJS.Platform;
   /** Used as is by the worker, not cached. Takes precedence over readdir. */
-  listDistros?: () => string[];
+  listDistros?: () => string[] | Promise<string[]>;
   /** Builds one cached distro lister, kept until the probe changes. */
   readdir?: (root: string) => Promise<Array<{ name: string; isFile(): boolean }>>;
   /** `root` is the share the distro was listed under. */
@@ -92,8 +92,8 @@ export interface ScenarioOptions {
   /** Rows for workspace.list. */
   workspaces?: (localDir: string) => unknown[];
   projects?: unknown[];
-  /** Makes project.list throw. */
-  projectListFails?: boolean;
+  /** Makes project.list throw, always or for as long as the function returns true. */
+  projectListFails?: boolean | (() => boolean);
   distros?: Distros;
   /** Distros under `\\wsl$\`, when that share must differ from `\\wsl.localhost\`. */
   legacyDistros?: Distros;
@@ -190,7 +190,8 @@ export function buildScenario(id: ScenarioId, opts: ScenarioOptions = {}) {
     'workspace.readContext': readContext,
     'workspace.list': () => ({ workspaces: config.workspaces?.(localDir) ?? [], truncated: false }),
     'project.list': () => {
-      if (config.projectListFails) throw new Error('project.list failed');
+      const { projectListFails: fails } = config;
+      if (typeof fails === 'function' ? fails() : fails) throw new Error('project.list failed');
       return { projects: config.projects ?? [], truncated: false };
     },
     'statusBar.update': () => ({ ok: true }),

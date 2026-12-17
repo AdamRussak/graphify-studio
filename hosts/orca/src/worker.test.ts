@@ -1407,6 +1407,66 @@ test('S7m: moving the focus to an unlisted workspace publishes its id exactly on
   });
 });
 
+/**
+ * The focused workspace cannot be read at startup; `makeReadable` changes that, and Orca then sends
+ * workspace.changed with the same id. The worker must not take that id for one it already shows.
+ */
+async function expectPublishedOnceReadable(scenario: Scenario, id: string, makeReadable: () => void): Promise<void> {
+  await runScenario(scenario, async (mounted) => {
+    const before = await mounted.request('graph.summary', { workspaceId: id });
+    assert.equal(before.loaded, false, 'precondition: the focused workspace cannot be read yet');
+    const posts = mounted.posts.length;
+
+    makeReadable();
+    await mounted.emit('workspace.changed', { context: scenario.focus(id) });
+    // A second event for the same workspace must not publish it again.
+    await mounted.emit('workspace.changed', { context: scenario.focus(id) });
+    const status = scenario.host.callsOf('statusBar.update').at(-1) as { tone?: string; tooltip?: string };
+    assert.deepEqual(
+      { published: publishedIds(mounted, posts), tone: status.tone, tooltip: status.tooltip },
+      { published: [id], tone: 'success', tooltip: 'Graph is up to date' },
+      'the panel would stay on the remote-runtime message for a workspace that can now be read'
+    );
+    const after = await mounted.request('graph.summary', {});
+    assert.equal(after.loaded, true, after.error);
+    assert.equal(after.workspaceId, id);
+    assert.equal(after.stats.nodes, 3);
+  });
+}
+
+test('S7m: a focused unlisted workspace is published once when workspace.list starts to return it', async () => {
+  let listed = false;
+  const scenario = buildScenario('S7m', {
+    ...listedAandB,
+    workspaces: (localDir) => [
+      workspaceRow(WORKSPACE_B, `${localDir}-b`, 'local'),
+      ...(listed ? [workspaceRow(WORKSPACE_A, localDir, 'local')] : [])
+    ]
+  });
+  await expectPublishedOnceReadable(scenario, WORKSPACE_A, () => {
+    listed = true;
+  });
+});
+
+test('S4: a focused WSL workspace is published once when the distro listing works after a timeout', async () => {
+  let answers = false;
+  const scenario = buildScenario('S4', {
+    distros: { debian: SAMPLE_GRAPH },
+    probe: { listDistros: () => (answers ? ['debian'] : new Promise<string[]>(() => {})), timeoutMs: 250 }
+  });
+  await expectPublishedOnceReadable(scenario, DERIVED_ID, () => {
+    answers = true;
+  });
+});
+
+test('S4: a focused WSL workspace is published once when project.list works after a failure', async () => {
+  let fails = true;
+  const scenario = buildScenario('S4', { projectListFails: () => fails });
+  await expectPublishedOnceReadable(scenario, DERIVED_ID, () => {
+    fails = false;
+  });
+});
+
 // editor.open, chat.targets and agent.launch follow the same id rules as the graph requests.
 
 test('S7m: editor.open with the "none" sentinel opens the file in the focused workspace', async () => {
