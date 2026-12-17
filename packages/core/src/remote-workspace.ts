@@ -206,8 +206,7 @@ async function resolveWorkspaceIdFsPathInner(
  * function caches every result, including a timed-out empty list, for `ttlMs`
  * and shares one listing that is already in flight.
  *
- * The default readdir is `fs.promises.readdir`. A real Windows share is not
- * exercised in this repo's tests.
+ * The default readdir is `fs.promises.readdir`.
  */
 export function createWslDistroLister(
   options?: WslDistroListerOptions

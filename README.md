@@ -1,5 +1,7 @@
 # Graphify Studio
 
+[![CI](https://github.com/AdamRussak/graphify-studio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdamRussak/graphify-studio/actions/workflows/ci.yml?query=branch%3Amain)
+
 Turn your Graphify code graph into AI-ready context: pick a symbol, path or cycle and copy the prompt, draft it into an agent's chat, or start a new agent with it. Also includes a WebGL community map, call-flow/blast-radius DAG and risk radar.
 
 ![Pick a symbol and send its callers, callees and file:line references to an Orca agent as a ready-made prompt.](assets/cover.png)
@@ -210,14 +212,26 @@ code --uninstall-extension local.graphify-studio
 
 ## Development
 
-### Build and test
+### Build
 
 ```bash
 npm install
 npm run build
-npm run typecheck
-npm test
 ```
+
+### Testing
+
+After a build, run the checks CI runs. You need the `orca` CLI, and Docker for the last command:
+
+```bash
+orca plugin types . && npm run typecheck
+npm run lint -- --max-warnings 0
+npm test
+npm run check:dist
+npm run test:e2e:host
+```
+
+See [docs/testing.md](docs/testing.md) for what each layer covers, the scenario matrix, known limitations and how to bump the Orca version.
 
 ### Standalone browser preview
 
