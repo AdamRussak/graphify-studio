@@ -1,5 +1,6 @@
 // Scenarios S1, S2 and S7 against a real headless Orca host and a paired remote runtime (issue #3).
 // Headless `orca serve` has no focused workspace, so every request names its workspaceId.
+// Local gate (macOS, desktop Orca, Docker), not CI: headless Orca on Linux has no plugin service. See docs/testing.md.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

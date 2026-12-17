@@ -222,13 +222,18 @@ npm run build
 
 ### Testing
 
-After a build, these commands cover the main checks. They are a subset of what CI runs. You need the `orca` CLI, and Docker for the last command:
+After a build, these commands cover the main checks. They are a subset of what CI runs. You need the `orca` CLI:
 
 ```bash
 npm run typecheck
 npm run lint -- --max-warnings 0
 npm test
 npm run check:dist
+```
+
+The end-to-end tests against a real Orca host are a local gate and do not run in CI: headless Orca on Linux fails with `Plugin service is not available on this runtime`, and GitHub's macOS runners have no Docker. Run them on macOS, with the desktop Orca app and Docker, before merging changes to the `hosts/orca` worker or `e2e/orca-host`:
+
+```bash
 npm run test:e2e:host
 ```
 

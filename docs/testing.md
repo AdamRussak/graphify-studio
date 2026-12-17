@@ -4,7 +4,7 @@ How Graphify Studio is tested, what each layer can and cannot prove, and how to 
 
 ## Run everything locally
 
-You need Node.js 22 and the `orca` CLI on your `PATH`, plus a running Docker with Compose for the real-host e2e. On Linux, check that `orca --version` prints an Orca version: GNOME's screen reader is also called `orca`.
+You need Node.js 22 and the `orca` CLI on your `PATH`. The last command, the [real-host e2e](#real-host-e2e), also needs macOS with the desktop Orca app and a running Docker with Compose. Skip it on Linux, where it cannot pass. On Linux, also check that `orca --version` prints an Orca version: GNOME's screen reader is also called `orca`.
 
 Run these from the repository root, in this order:
 
@@ -37,7 +37,7 @@ npm run test:e2e:host
 | Unit | `npm run test:unit` | `ci.yml` → `unit` (Node 20 and 22) | protocol and core built |
 | Committed bundles | `npm run check:dist` | `ci.yml` → `orca-plugin` | `npm ci` |
 | Orca plugin | `npm run test:orca` | `ci.yml` → `orca-plugin` | `orca` CLI, current `hosts/orca/dist` |
-| Real-host e2e | `npm run test:e2e:host` | `ci.yml` → `e2e-orca-host` | `orca` CLI, Docker, current `hosts/orca/dist` |
+| Real-host e2e | `npm run test:e2e:host` | Local only, not in CI | macOS, desktop Orca with its `orca` CLI, Docker, current `hosts/orca/dist` |
 | Nightly | — | `nightly.yml` | GitHub Actions |
 
 ### Lint
@@ -87,9 +87,25 @@ Orca installs the bundles committed in `hosts/orca/dist`. `npm run check:dist` r
 
 ### CI contract tests
 
-`tests/ci/ci-contract.test.mjs` checks the workflows themselves: required jobs and scripts, read-only permissions, timeouts, actions pinned to a commit SHA, and the Orca pin.
+`tests/ci/ci-contract.test.mjs` checks the workflows themselves: required jobs and scripts, read-only permissions, timeouts, actions pinned to a commit SHA, and the Orca pin. It also checks that neither `ci.yml` nor the nightly canary runs the real-host e2e.
 
 ### Real-host e2e
+
+**This suite is a local gate. It does not run in CI**, so a green pull request says nothing about it. Run it on macOS, with the desktop Orca app and Docker running, before you merge a change to the `hosts/orca` worker or to the harness in `e2e/orca-host`:
+
+```bash
+npm run build
+npm run test:e2e:host
+```
+
+GitHub's runners cannot run it:
+
+- **Linux:** headless `orca serve` has no plugin service. With Orca 1.4.312, both the server tarball and the `.deb` start, but `orca plugin dev load` fails with `Plugin service is not available on this runtime`.
+- **macOS:** the runners have no Docker, which S7 and the `known-limitation` test need.
+
+Every pull request still has to pass the mock scenarios: S1–S10, with S7m standing in for S7.
+
+**Follow-up:** revisit this when Orca ships a headless plugin service on Linux. Watch the Orca release notes and the nightly canary. The canary only shows that the plugin tests pass on the latest Orca, so to confirm the service exists, try `orca plugin dev load` against a headless `orca serve` on Linux.
 
 `e2e/orca-host` runs the built plugin in a real Orca:
 
@@ -110,13 +126,13 @@ docker ps -a --filter label=graphify-e2e=1
 `nightly.yml` runs on a schedule and can be started by hand. It has two jobs:
 
 - **`e2e-wsl-windows`** installs a WSL1 Ubuntu distro on `windows-latest` and runs S11 against it. The job fails if the S11 tests are skipped.
-- **`orca-latest-canary`** runs the Orca plugin tests and the real-host e2e with the latest Orca release. The remote container stays on the pinned version. If the job fails on `main`, it comments on the open issue titled `ci-canary: Orca latest failing` that `github-actions[bot]` created, and opens a new one if there is none. An issue with that title from anyone else is ignored.
+- **`orca-latest-canary`** runs the Orca plugin tests with the latest Orca release. It does not run the [real-host e2e](#real-host-e2e). If the job fails on `main`, it comments on the open issue titled `ci-canary: Orca latest failing` that `github-actions[bot]` created, and opens a new one if there is none. An issue with that title from anyone else is ignored.
 
 ## Scenario matrix
 
-The scenarios come from [issue #3](https://github.com/AdamRussak/graphify-studio/issues/3): workspaces in WSL, SSH and other remote runtimes. The ID is the prefix of the test name.
+The scenarios come from [issue #3](https://github.com/AdamRussak/graphify-studio/issues/3): workspaces in WSL, SSH and other remote runtimes. The ID is the prefix of the test name. Mock scenarios run on every pull request. The real-host column is the [local gate](#real-host-e2e).
 
-| ID | What it covers | Mock | Real host | Nightly |
+| ID | What it covers | Mock | Real host (local) | Nightly |
 |---|---|:---:|:---:|:---:|
 | **S1** | A local workspace with a graph loads, and sync runs graphify. A listed WSL workspace with a readable path also loads. | ✓ | ✓ (load only) | |
 | **S2** | A local workspace without a graph says to run `graphify extract`. | ✓ | ✓ | |
@@ -140,6 +156,7 @@ Where the tests are:
 
 ## Known limitations
 
+- **CI never loads the plugin into a real Orca host.** The [real-host e2e](#real-host-e2e) runs only on a developer's Mac, so someone has to remember to run it.
 - **A headless worker cannot see paired runtimes.** Its project and workspace lists hold only local entries, and it has no focused workspace, so it cannot tell that an ID is remote. Real-host S7 therefore expects `Workspace <id> is not open in this Orca window.` Only the mock tests cover the "remote runtime (WSL or SSH)" wording.
 - **Real WSL runs only in the nightly Windows job**, and only on WSL1. Pull requests rely on mocks for it.
 - **SSH has no real-host test.** S6 is mock only.
@@ -177,7 +194,7 @@ For 1.4.312 the second command prints the stored `debSha256` value:
 4447e45146e18a6ff3ac30e7176e50d45110623ccc9de370208929946fbb1e77
 ```
 
-Then run `npm run test:ci`, `npm run test:orca` and `npm run test:e2e:host`. The first and last read the pin. The local Orca under test is still the one on your `PATH`, so update it too.
+Then run `npm run test:ci`, `npm run test:orca` and, on macOS, `npm run test:e2e:host`. The first and last read the pin. The local Orca under test is still the one on your `PATH`, so update it too.
 
 These fail closed, so a wrong pin stops the run instead of installing an unverified file:
 

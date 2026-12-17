@@ -102,6 +102,14 @@ function collectUses(node) {
   );
 }
 
+/** The `run` scripts of a job's steps. */
+const runScripts = (job) => asList(job?.steps).flatMap((step) => step?.run ?? []);
+
+const HOST_E2E = /(?<![\w:-])test:e2e:host(?![\w:-])|e2e\/orca-host/;
+const HOST_E2E_IS_LOCAL =
+  'the real-host e2e is a local gate, because headless Orca on Linux has no plugin service; ' +
+  'see "Real-host e2e" in docs/testing.md';
+
 /** Node versions from any matrix axis or include entry whose name mentions "node". */
 function matrixNodeVersions(matrix) {
   return [matrix, ...asList(matrix.include)]
@@ -143,9 +151,9 @@ test('ci: ci.yml cancels superseded runs through top-level concurrency', () => {
   );
 });
 
-test('ci: ci.yml defines lint, unit (Node 20 and 22), orca-plugin and e2e-orca-host', () => {
+test('ci: ci.yml defines lint, unit (Node 20 and 22) and orca-plugin', () => {
   const jobs = jobsOf(readYaml(CI), CI);
-  assertHasJobs(jobs, ['lint', 'unit', 'orca-plugin', 'e2e-orca-host'], CI);
+  assertHasJobs(jobs, ['lint', 'unit', 'orca-plugin'], CI);
 
   const matrix = jobs.unit.strategy?.matrix;
   assert.ok(isObject(matrix), `${CI}: unit.strategy.matrix missing`);
@@ -156,10 +164,18 @@ test('ci: ci.yml defines lint, unit (Node 20 and 22), orca-plugin and e2e-orca-h
       `${CI}: unit matrix needs a Node ${major}.x entry, found [${versions.join(', ')}]`,
     );
   }
+});
 
-  assert.ok(
-    asList(jobs['e2e-orca-host'].needs).includes('orca-plugin'),
-    `${CI}: e2e-orca-host must list orca-plugin in "needs"`,
+test('ci: ci.yml does not run the real-host e2e', () => {
+  const jobs = jobsOf(readYaml(CI), CI);
+  assert.ok(!('e2e-orca-host' in jobs), `${CI}: remove job e2e-orca-host: ${HOST_E2E_IS_LOCAL}`);
+  const offenders = Object.keys(jobs).filter((name) =>
+    runScripts(jobs[name]).some((script) => HOST_E2E.test(script)),
+  );
+  assert.deepEqual(
+    offenders,
+    [],
+    `${CI}: jobs running test:e2e:host: ${offenders.join(', ')}: ${HOST_E2E_IS_LOCAL}`,
   );
 });
 
@@ -259,6 +275,20 @@ test('ci: nightly.yml is schedule/manual only, with issues:write limited to the 
     jobs['orca-latest-canary'].permissions.issues,
     'write',
     `${NIGHTLY}: orca-latest-canary must request issues: write explicitly, not write-all`,
+  );
+});
+
+test('ci: the nightly canary runs test:orca but not the real-host e2e', () => {
+  const jobs = jobsOf(readYaml(NIGHTLY), NIGHTLY);
+  assertHasJobs(jobs, ['orca-latest-canary'], NIGHTLY);
+  const scripts = runScripts(jobs['orca-latest-canary']);
+  assert.ok(
+    scripts.some((script) => /(?<![\w:-])test:orca(?![\w:-])/.test(script)),
+    `${NIGHTLY}: orca-latest-canary must run test:orca`,
+  );
+  assert.ok(
+    !scripts.some((script) => HOST_E2E.test(script)),
+    `${NIGHTLY}: orca-latest-canary must not run test:e2e:host: ${HOST_E2E_IS_LOCAL}`,
   );
 });
 
