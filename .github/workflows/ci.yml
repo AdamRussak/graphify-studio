@@ -27,6 +27,19 @@ jobs:
           node-version: '22.x'
           cache: 'npm'
 
+      # Server tarball, not the desktop .deb: hosts/orca typecheck only needs
+      # the CLI (`orca plugin types`), and the .deb pulls desktop libraries a
+      # headless runner does not have. Must run before npm ci. After install,
+      # node_modules/.bin/baseline-browser-mapping is a symlink and
+      # `orca plugin types` / `plugin inspect` fail plugin_invalid.
+      - name: Setup Orca
+        uses: ./.github/actions/setup-orca
+        with:
+          flavor: server
+
+      - name: Generate Orca plugin types
+        run: orca plugin types .
+
       - name: Install dependencies
         run: npm ci
 
@@ -39,7 +52,8 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
-      # TODO(T7): remove once nightly.yml and e2e-orca-host exist
+      # TODO(T7): remove continue-on-error once nightly.yml lands. This
+      # workflow now has e2e-orca-host; the nightly contract stays red until T7.
       - name: Run CI contract tests
         continue-on-error: true
         run: npm run test:ci
@@ -124,4 +138,71 @@ jobs:
         with:
           name: test-orca-results
           path: ${{ runner.temp }}/test-orca.json
+          if-no-files-found: warn
+
+  e2e-orca-host:
+    needs: orca-plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Same server tarball the remote-runtime image verifies against
+      # orca-server-sha256sums.txt. The desktop .deb needs libraries this
+      # runner does not install.
+      - name: Setup Orca
+        uses: ./.github/actions/setup-orca
+        with:
+          flavor: server
+
+      - name: Run real Orca host end-to-end tests
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/e2e-orca-host"
+          npm run test:e2e:host 2>&1 | tee "${RUNNER_TEMP}/e2e-orca-host/raw.log"
+
+      - name: Sanitize e2e logs
+        if: always()
+        run: |
+          set -euo pipefail
+          raw="${RUNNER_TEMP}/e2e-orca-host/raw.log"
+          out="${RUNNER_TEMP}/e2e-orca-host/sanitized.log"
+          if [[ ! -f "$raw" ]]; then
+            echo "e2e log was not produced" > "$out"
+            exit 0
+          fi
+          sed -E \
+            -e 's#orca://pair\?[^[:space:]"'"'"']+#orca://pair?[redacted]#g' \
+            -e 's#orca%3A%2F%2Fpair%3F[^[:space:]"'"'"'&]+#orca%3A%2F%2Fpair%3F[redacted]#g' \
+            -e 's#--approve[[:space:]]+ap1-[0-9a-fA-F]+#--approve [redacted]#g' \
+            -e 's#Fingerprint:[[:space:]]*[^[:space:]]+#Fingerprint: [redacted]#g' \
+            -e 's#ap1-[0-9a-fA-F]+#[redacted]#g' \
+            "$raw" > "$out"
+
+      - name: Remove e2e containers
+        if: always()
+        run: |
+          set +e
+          docker ps -aq --filter label=graphify-e2e=1 | xargs -r docker rm -f
+          docker network ls -q --filter label=graphify-e2e=1 | xargs -r docker network rm
+          exit 0
+
+      - name: Upload sanitized e2e logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-orca-host-logs
+          path: ${{ runner.temp }}/e2e-orca-host/sanitized.log
           if-no-files-found: warn
