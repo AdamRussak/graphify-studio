@@ -1176,6 +1176,30 @@ for (const [label, input] of [
   });
 }
 
+test('S7m: with no focused workspace, a request without a workspaceId uses the listed workspace', async () => {
+  // Guard for the fix above: only a focused workspace that is not listed may stop the fallback.
+  const contexts: ScenarioOptions[] = [{ noFocus: true }, { focusedId: null }];
+  for (const options of contexts) {
+    const scenario = buildScenario('S7m', {
+      ...options,
+      // Not named like the context, so it cannot be matched as the focused workspace by name and branch.
+      workspaces: (localDir) => [{ ...workspaceRow(LOCAL_ID, localDir, 'local'), name: 'other' }]
+    });
+    await runScenario(scenario, async (mounted) => {
+      for (const method of ['graph.summary', 'graph.reload'] as const) {
+        const summary = await mounted.request(method, {});
+        assert.equal(summary.loaded, true, summary.error ?? `${method} must load the listed workspace`);
+        assert.equal(summary.workspaceId, LOCAL_ID);
+        assert.equal(summary.stats.nodes, 3);
+      }
+      const sync = await mounted.request('graph.sync', { mode: 'update' });
+      assert.equal(sync.ok, true, sync.error ?? 'graph.sync must scan the listed workspace');
+      assert.equal(sync.summary?.workspaceId, LOCAL_ID);
+      assert.equal(scenario.graphifyRan(), true);
+    });
+  }
+});
+
 test('S9: a hanging share gives the runtime message within the bound and is not read again', async () => {
   let reads = 0;
   const scenario = buildScenario('S9', {

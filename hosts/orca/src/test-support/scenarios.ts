@@ -83,8 +83,8 @@ export type ScenarioId = 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7m' | 'S9' 
 type Distros = Record<string, object | null>;
 
 export interface ScenarioOptions {
-  /** Id that workspace.readContext names as focused. */
-  focusedId?: string;
+  /** Id that workspace.readContext names as focused, or null for a context without a workspaceId. */
+  focusedId?: string | null;
   /** Makes workspace.readContext return null: no workspace is focused. */
   noFocus?: boolean;
   /** Graph in `localDir`, or null for none. */
@@ -101,7 +101,7 @@ export interface ScenarioOptions {
   probe?: WslProbe | null;
 }
 
-export function workspaceRow(id: string, workspacePath: string, hostId: string): unknown {
+export function workspaceRow(id: string, workspacePath: string, hostId: string) {
   return { id, kind: 'worktree', name: 'repo', path: workspacePath, branch: 'main', hostId };
 }
 
@@ -182,7 +182,7 @@ export function buildScenario(id: ScenarioId, opts: ScenarioOptions = {}) {
       config.noFocus
         ? null
         : {
-            workspaceId: config.focusedId ?? DERIVED_ID,
+            ...(config.focusedId === null ? {} : { workspaceId: config.focusedId ?? DERIVED_ID }),
             branch: 'main',
             displayName: FOCUSED_NAME,
             terminals: []
