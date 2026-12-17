@@ -433,6 +433,33 @@ function isUnlistedRemoteFocus(listing: WorkspaceListing): boolean {
   return listing.workspaces.length === 0 && context.displayName.length > 0;
 }
 
+/**
+ * An explicit id this worker can recognise as a remote runtime without a
+ * workspace.list row: the WSL `<repoId>::<absolute POSIX path>` form, or an
+ * id that already carries an ssh: / runtime: host prefix.
+ */
+function isRecognisableRemoteWorkspaceId(workspaceId: string): boolean {
+  if (parseWorkspaceIdPath(workspaceId)) return true;
+  const decoded = decodeHostId(workspaceId);
+  return (
+    workspaceId.startsWith('ssh:') ||
+    decoded.startsWith('ssh:') ||
+    decoded.startsWith('runtime:')
+  );
+}
+
+function unlistedWorkspaceIndex(workspaceId: string): GraphIndex {
+  const remote = isRecognisableRemoteWorkspaceId(workspaceId);
+  return new GraphIndex(null, null, {
+    workspaceId,
+    workspaceName: remote ? 'Remote workspace' : workspaceId,
+    graphPath: null,
+    error: remote
+      ? UNLISTED_RUNTIME_ERROR
+      : `Workspace ${workspaceId} is not open in this Orca window.`
+  });
+}
+
 function remoteHostError(hostId: string | null): string {
   const decoded = decodeHostId(hostId ?? '');
   if ((hostId ?? '').startsWith('ssh:') || decoded.startsWith('ssh:')) {
@@ -627,8 +654,8 @@ async function resolveIndex(orca: OrcaWorkerApi, workspaceId?: string): Promise<
     const match = listing.workspaces.find((workspace) => workspace.id === workspaceId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
-    if (listing.focused) return ensureDiskIndex(orca, listing.focused);
-    return missingWorkspaceIndex(workspaceId, listing);
+    // Never substitute the focused workspace for an id the caller named.
+    return unlistedWorkspaceIndex(workspaceId);
   }
 
   const documentEntry = [...cache.values()].find((entry) => entry.source === 'document');

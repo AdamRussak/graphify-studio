@@ -8571,6 +8571,20 @@ function isUnlistedRemoteFocus(listing) {
   }
   return listing.workspaces.length === 0 && context.displayName.length > 0;
 }
+function isRecognisableRemoteWorkspaceId(workspaceId) {
+  if (parseWorkspaceIdPath(workspaceId)) return true;
+  const decoded = decodeHostId2(workspaceId);
+  return workspaceId.startsWith("ssh:") || decoded.startsWith("ssh:") || decoded.startsWith("runtime:");
+}
+function unlistedWorkspaceIndex(workspaceId) {
+  const remote = isRecognisableRemoteWorkspaceId(workspaceId);
+  return new GraphIndex(null, null, {
+    workspaceId,
+    workspaceName: remote ? "Remote workspace" : workspaceId,
+    graphPath: null,
+    error: remote ? UNLISTED_RUNTIME_ERROR : `Workspace ${workspaceId} is not open in this Orca window.`
+  });
+}
 function remoteHostError(hostId) {
   const decoded = decodeHostId2(hostId ?? "");
   if ((hostId ?? "").startsWith("ssh:") || decoded.startsWith("ssh:")) {
@@ -8730,8 +8744,7 @@ async function resolveIndex(orca, workspaceId) {
     const match = listing2.workspaces.find((workspace) => workspace.id === workspaceId);
     if (match) return ensureDiskIndex(orca, match);
     if (cached) return cached.index;
-    if (listing2.focused) return ensureDiskIndex(orca, listing2.focused);
-    return missingWorkspaceIndex(workspaceId, listing2);
+    return unlistedWorkspaceIndex(workspaceId);
   }
   const documentEntry = [...cache.values()].find((entry) => entry.source === "document");
   const listing = await listedWorkspaces(orca);

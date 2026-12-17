@@ -70,7 +70,9 @@ export function FlowDagLens({
   const [depth, setDepth] = useState<number>(2);
   const [includeInferred, setIncludeInferred] = useState(true);
   const [selectedRelations, setSelectedRelations] = useState<string[]>([]);
-  const [targetNodeId, setTargetNodeId] = useState<string>(() => summary.gods[1]?.id ?? summary.gods[0]?.id ?? '');
+  const [targetNodeId, setTargetNodeId] = useState<string>(
+    () => externalTargetNodeId ?? summary.gods[1]?.id ?? summary.gods[0]?.id ?? ''
+  );
   const [subgraph, setSubgraph] = useState<SubgraphResult | null>(null);
   const [flowNodes, setFlowNodes] = useState<Array<Node<FlowNodeCardData>>>([]);
   const [flowEdges, setFlowEdges] = useState<Edge[]>([]);
@@ -83,14 +85,14 @@ export function FlowDagLens({
 
   useEffect(() => {
     setSelectedRelations([]);
-    setTargetNodeId(summary.gods[1]?.id ?? summary.gods[0]?.id ?? '');
   }, [workspaceId, summary.gods]);
 
+  // An external shortest-path target wins over the default god. A new gods
+  // array (summary refresh or filter reload) must not replace it; gods[1]
+  // applies only when there is no external target, including a workspace switch.
   useEffect(() => {
-    if (externalTargetNodeId) {
-      setTargetNodeId(externalTargetNodeId);
-    }
-  }, [externalTargetNodeId]);
+    setTargetNodeId(externalTargetNodeId ?? summary.gods[1]?.id ?? summary.gods[0]?.id ?? '');
+  }, [workspaceId, summary.gods, externalTargetNodeId]);
 
   const effectiveFocusId =
     focusNodeId ?? summary.defaultFocusNodeId ?? summary.gods[0]?.id ?? '';
