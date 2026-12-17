@@ -215,23 +215,24 @@ code --uninstall-extension local.graphify-studio
 ### Build
 
 ```bash
+orca plugin types .   # only needed for typecheck; run it before npm install
 npm install
 npm run build
 ```
 
 ### Testing
 
-After a build, run the checks CI runs. You need the `orca` CLI, and Docker for the last command:
+After a build, these commands cover the main checks. They are a subset of what CI runs. You need the `orca` CLI, and Docker for the last command:
 
 ```bash
-orca plugin types . && npm run typecheck
+npm run typecheck
 npm run lint -- --max-warnings 0
 npm test
 npm run check:dist
 npm run test:e2e:host
 ```
 
-See [docs/testing.md](docs/testing.md) for what each layer covers, the scenario matrix, known limitations and how to bump the Orca version.
+See [docs/testing.md](docs/testing.md) for the full list of checks, what each layer covers, the scenario matrix, known limitations and how to bump the Orca version.
 
 ### Standalone browser preview
 

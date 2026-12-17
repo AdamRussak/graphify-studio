@@ -9,8 +9,8 @@ You need Node.js 22 and the `orca` CLI on your `PATH`, plus a running Docker wit
 Run these from the repository root, in this order:
 
 ```bash
-npm ci
 orca plugin types .
+npm ci
 npm run build
 npm run lint -- --max-warnings 0
 npm run typecheck
@@ -58,7 +58,7 @@ CI also runs `actionlint` on the workflows.
 orca plugin types .
 ```
 
-CI does this before `npm ci`, because a symlink in `node_modules/.bin` can make the command fail with `plugin_invalid`. If you see that error, remove `node_modules`, generate the types, then run `npm ci` again.
+Do this before `npm ci` or `npm install`, as CI does, because a symlink in `node_modules/.bin` can make the command fail with `plugin_invalid`. If you see that error, remove `node_modules`, generate the types, then run `npm ci` again.
 
 ### Unit
 
@@ -83,7 +83,7 @@ npm run test:orca
 
 ### Committed bundles (`check:dist`)
 
-Orca installs the bundles committed in `hosts/orca/dist`. `npm run check:dist` rebuilds everything and fails if the result differs from what is staged or committed. When it fails, stage the rebuilt `hosts/orca/dist` and commit it with your change. The source maps embed the source, so even a comment change in `packages/core/src` can change them.
+Orca installs the bundles committed in `hosts/orca/dist`. `npm run check:dist` rebuilds everything and fails if a tracked file there differs from the git index. It ignores untracked files, and it passes if the rebuilt files are staged but not committed. The `orca-plugin` job in CI also rejects staged or untracked files under `hosts/orca/dist`. When the check fails, stage the rebuilt `hosts/orca/dist` and commit it with your change. The source maps embed the source, so even a comment change in `packages/core/src` can change them.
 
 ### CI contract tests
 
@@ -110,7 +110,7 @@ docker ps -a --filter label=graphify-e2e=1
 `nightly.yml` runs on a schedule and can be started by hand. It has two jobs:
 
 - **`e2e-wsl-windows`** installs a WSL1 Ubuntu distro on `windows-latest` and runs S11 against it. The job fails if the S11 tests are skipped.
-- **`orca-latest-canary`** runs the Orca plugin tests and the real-host e2e with the latest Orca release. The remote container stays on the pinned version. If the job fails on `main`, it opens one issue titled `ci-canary: Orca latest failing`, or comments on it if it is already open.
+- **`orca-latest-canary`** runs the Orca plugin tests and the real-host e2e with the latest Orca release. The remote container stays on the pinned version. If the job fails on `main`, it comments on the open issue titled `ci-canary: Orca latest failing` that `github-actions[bot]` created, and opens a new one if there is none. An issue with that title from anyone else is ignored.
 
 ## Scenario matrix
 
@@ -159,16 +159,22 @@ CI and the e2e container use the version pinned in `.github/orca-version.json`. 
 | Field | Value |
 |---|---|
 | `version` | The release version, without the leading `v`. |
-| `debSha256` | SHA-256 of `orca-ide_<version>_amd64.deb`. |
-| `serverSha256` | SHA-256 of `orca-server-linux-x64.tar.gz`. |
+| `debSha256` | SHA-256 of `orca-ide_<version>_amd64.deb`, as 64 hex characters. |
+| `serverSha256` | SHA-256 of `orca-server-linux-x64.tar.gz`, as 64 hex characters. |
 
-The release's `orca-server-sha256sums.txt` lists only the server tarballs. Take the `.deb` hash from the digest GitHub records for the release asset:
+The release's `orca-server-sha256sums.txt` lists only the server tarballs. Take the `.deb` hash from the digest GitHub records for the release asset. GitHub writes it as `sha256:<hash>`, but the pin must hold only the hash, so the second command strips the `sha256:` prefix:
 
 ```bash
 VERSION=1.4.312
 curl -fsSL "https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
 gh api "repos/stablyai/orca/releases/tags/v${VERSION}" \
-  --jq '.assets[] | select(.name | endswith("_amd64.deb")) | .digest'
+  --jq '.assets[] | select(.name | endswith("_amd64.deb")) | .digest | ltrimstr("sha256:")'
+```
+
+For 1.4.312 the second command prints the stored `debSha256` value:
+
+```text
+4447e45146e18a6ff3ac30e7176e50d45110623ccc9de370208929946fbb1e77
 ```
 
 Then run `npm run test:ci`, `npm run test:orca` and `npm run test:e2e:host`. The first and last read the pin. The local Orca under test is still the one on your `PATH`, so update it too.
