@@ -192,12 +192,14 @@ runs:
           exit 1
         fi
 
-        # Expose as `orca` in a dedicated bin dir prepended to PATH so it shadows
-        # GNOME's /usr/bin/orca screen reader on Linux runners.
-        BIN_DIR="${RUNNER_TEMP}/orca-bin"
+        # One bin dir per flavor, both prepended, so installing server does not
+        # replace the .deb (or the reverse). `orca` is this flavor. `orca-deb`
+        # and `orca-server` stay invocable. Either name shadows GNOME orca.
+        BIN_DIR="${RUNNER_TEMP}/orca-bin-${INPUT_FLAVOR}"
         mkdir -p "$BIN_DIR"
         ln -sfn "$ORCA_TARGET" "${BIN_DIR}/orca"
         ln -sfn "$ORCA_TARGET" "${BIN_DIR}/orca-ide"
+        ln -sfn "$ORCA_TARGET" "${BIN_DIR}/orca-${INPUT_FLAVOR}"
 
         echo "$BIN_DIR" >> "$GITHUB_PATH"
         echo "orca-bin=${BIN_DIR}/orca" >> "$GITHUB_OUTPUT"

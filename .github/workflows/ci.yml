@@ -27,15 +27,14 @@ jobs:
           node-version: '22.x'
           cache: 'npm'
 
-      # Server tarball, not the desktop .deb: hosts/orca typecheck only needs
-      # the CLI (`orca plugin types`), and the .deb pulls desktop libraries a
-      # headless runner does not have. Must run before npm ci. After install,
-      # node_modules/.bin/baseline-browser-mapping is a symlink and
-      # `orca plugin types` / `plugin inspect` fail plugin_invalid.
+      # The server tarball has no declarative typings, so `orca plugin types`
+      # cannot write them. The .deb does (same install as orca-plugin). Must
+      # run before npm ci: node_modules/.bin symlinks make plugin types fail
+      # plugin_invalid.
       - name: Setup Orca
         uses: ./.github/actions/setup-orca
         with:
-          flavor: server
+          flavor: deb
 
       - name: Generate Orca plugin types
         run: orca plugin types .
@@ -162,13 +161,29 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Same server tarball the remote-runtime image verifies against
-      # orca-server-sha256sums.txt. The desktop .deb needs libraries this
-      # runner does not install.
+      # Local serve and plugin dev load need the .deb. The server tarball
+      # reports "Plugin service is not available on this runtime". The remote
+      # image still installs and verifies that tarball itself.
       - name: Setup Orca
         uses: ./.github/actions/setup-orca
         with:
-          flavor: server
+          flavor: deb
+
+      - name: Assert the e2e host is the .deb Orca
+        run: |
+          set -euo pipefail
+          ORCA_PATH="$(command -v orca)"
+          ORCA_REAL="$(readlink -f "$ORCA_PATH")"
+          DEB_PATH="$(command -v orca-deb)"
+          DEB_REAL="$(readlink -f "$DEB_PATH")"
+          echo "which orca: ${ORCA_PATH}"
+          echo "orca realpath: ${ORCA_REAL}"
+          echo "which orca-deb: ${DEB_PATH}"
+          orca --version
+          if [[ "$ORCA_REAL" == *"/orca-server-"* || "$ORCA_REAL" != "$DEB_REAL" ]]; then
+            echo "::error::e2e host must be the .deb CLI (${DEB_REAL}), got ${ORCA_REAL}"
+            exit 1
+          fi
 
       - name: Run real Orca host end-to-end tests
         run: |
