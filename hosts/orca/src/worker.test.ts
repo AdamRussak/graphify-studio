@@ -670,6 +670,8 @@ async function runScenario(scenario: Scenario, body: (mounted: Mounted) => Promi
       await mounted.deactivate();
     }
   } finally {
+    // A failed mount returns no handle to deactivate, and its open file watchers would hang the run.
+    worker.deactivate();
     scenario.cleanup();
   }
 }
@@ -1241,6 +1243,244 @@ test('S7m: a `<repoId>::<path>` id uses the listed workspace with that projectId
 
 test('S7m: a `<repoId>::<path>` id whose path is not listed is refused, even when its repo is listed', async () => {
   await expectUnlisted(identityWorktrees, CLOSED_WORKTREE_ID, notOpenMessage(CLOSED_WORKTREE_ID));
+});
+
+test('S7m: a focused `<repoId>::<path>` id of a listed workspace is that workspace, not an unlisted one', async () => {
+  const scenario = buildScenario('S7m', identityWorktrees);
+  scenario.focus(`${DERIVED_REPO_ID}::${scenario.localDir}`);
+  await runScenario(scenario, async (mounted) => {
+    const published = publishedIds(mounted);
+    const workspaces = await mounted.request('workspaces.list', {});
+    const summary = await mounted.request('graph.summary', {});
+    const reload = await mounted.request('graph.reload', {});
+    const sync = await mounted.request('graph.sync', { mode: 'update' });
+    const loaded = { id: LISTED_IDENTITY, nodes: 3, error: undefined };
+    assert.deepEqual(
+      {
+        publishedAtStartup: published,
+        firstListed: workspaces[0]?.id,
+        summary: { id: summary.workspaceId, nodes: summary.stats.nodes, error: summary.error },
+        reload: { id: reload.workspaceId, nodes: reload.stats.nodes, error: reload.error },
+        sync: { ok: sync.ok, id: sync.summary?.workspaceId, error: sync.error }
+      },
+      {
+        publishedAtStartup: [LISTED_IDENTITY],
+        firstListed: LISTED_IDENTITY,
+        summary: loaded,
+        reload: loaded,
+        sync: { ok: true, id: LISTED_IDENTITY, error: undefined }
+      }
+    );
+  });
+});
+
+test('S7m: Windows paths in a `<repoId>::<path>` id match by meaning, not by spelling', async () => {
+  const variants: Array<[listed: string, requested: string[]]> = [
+    ['C:\\code\\repo', ['C:\\code\\repo', 'C:\\code\\repo\\', 'C:/code/repo', 'c:\\code\\repo', 'c:/Code/Repo/']],
+    ['\\\\server\\share\\repo', ['\\\\server\\share\\repo\\', '\\\\SERVER\\Share\\repo']]
+  ];
+  const refused: string[] = [];
+  for (const [listed, requested] of variants) {
+    const scenario = buildScenario('S7m', {
+      ...identityWorktrees,
+      workspaces: (localDir) => [
+        { ...workspaceRow(FOCUSED_IDENTITY, localDir, 'local'), projectId: DERIVED_REPO_ID },
+        { ...workspaceRow(LISTED_IDENTITY, listed, 'local'), projectId: DERIVED_REPO_ID }
+      ]
+    });
+    await runScenario(scenario, async (mounted) => {
+      for (const spelling of requested) {
+        const summary = await mounted.request('graph.summary', { workspaceId: `${DERIVED_REPO_ID}::${spelling}` });
+        // No graph exists at these paths; answering for the listed row is what counts.
+        if (summary.workspaceId !== LISTED_IDENTITY) refused.push(`${spelling} -> ${summary.error ?? summary.workspaceId}`);
+      }
+    });
+  }
+  assert.deepEqual(refused, [], 'each of these names the listed workspace');
+});
+
+test('S7m: path matching stays exact about other directories, and about case on POSIX', async () => {
+  const windows: ScenarioOptions = {
+    ...identityWorktrees,
+    workspaces: () => [{ ...workspaceRow(FOCUSED_IDENTITY, 'C:\\code\\repo', 'local'), projectId: DERIVED_REPO_ID }]
+  };
+  for (const other of ['C:\\code\\repo2', 'D:\\code\\repo', 'C:\\code']) {
+    const id = `${DERIVED_REPO_ID}::${other}`;
+    await expectUnlisted(windows, id, notOpenMessage(id));
+  }
+  const posix: ScenarioOptions = {
+    ...identityWorktrees,
+    workspaces: () => [{ ...workspaceRow(FOCUSED_IDENTITY, '/home/u/repo', 'local'), projectId: DERIVED_REPO_ID }]
+  };
+  const upper = `${DERIVED_REPO_ID}::/home/u/Repo`;
+  await expectUnlisted(posix, upper, notOpenMessage(upper));
+});
+
+// Focus on an unlisted workspace: the worker must keep following it. The panel treats graph.updated
+// for another id as a workspace switch, so publishing a listed workspace would take the panel there.
+
+const WORKSPACE_A = 'identity:wt2:local:0a6f2c1e-7b1d-4c52-9d0e-3f4a5b6c7d8e';
+const WORKSPACE_B = 'identity:wt2:local:1b7e3d2f-8c2e-4d63-8e1f-405b6c7d8e9f';
+
+/** Lists b, then a. Only a has a graph. */
+const listedAandB: ScenarioOptions = {
+  ...onPlatform('linux'),
+  focusedId: WORKSPACE_A,
+  workspaces: (localDir) => [
+    workspaceRow(WORKSPACE_B, `${localDir}-b`, 'local'),
+    workspaceRow(WORKSPACE_A, localDir, 'local')
+  ]
+};
+
+function publishedIds(mounted: Mounted, since = 0): Array<string | undefined> {
+  return mounted.posts
+    .slice(since)
+    .filter((post) => post.event === 'graph.updated')
+    .map((post) => (post.payload as { workspaceId?: string }).workspaceId);
+}
+
+test('S7m: with an unlisted focus, a background graph change in another workspace is not published', async () => {
+  const scenario = buildScenario('S7m', listedAandB);
+  await runScenario(scenario, async (mounted) => {
+    // a was focused at startup, so its graph file is watched. Then the focus moves away.
+    await mounted.emit('workspace.changed', { context: scenario.focus('wsl-ws') });
+    const posts = mounted.posts.length;
+    const statusUpdates = scenario.host.callsOf('statusBar.update').length;
+    const listings = scenario.host.callsOf('workspace.list').length;
+
+    // A watcher that has just started can miss a write on macOS, so write again until the worker reacts.
+    // Each wait is longer than the worker's 300 ms debounce, which a new write restarts.
+    const graphFile = path.join(scenario.localDir, 'graphify-out', 'graph.json');
+    let reloaded = false;
+    for (let attempt = 0; attempt < 8 && !reloaded; attempt += 1) {
+      fs.writeFileSync(graphFile, JSON.stringify(ONE_NODE_GRAPH), 'utf8');
+      reloaded = await waitFor(() => scenario.host.callsOf('workspace.list').length > listings, 800);
+    }
+    assert.equal(reloaded, true, 'precondition: the changed graph file triggers a reload');
+    // The reload has started; let it finish before checking what it published.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const statusAfter = scenario.host.callsOf('statusBar.update').length;
+    const published = publishedIds(mounted, posts);
+    const summary = await mounted.request('graph.summary', { workspaceId: WORKSPACE_A });
+    assert.equal(summary.stats.nodes, 1, 'precondition: the reload has finished');
+
+    assert.deepEqual(published, [], 'the panel would switch to the workspace that changed');
+    assert.equal(statusAfter, statusUpdates, 'the status bar must not show another workspace');
+  });
+});
+
+test('S7m: with an unlisted focus, reload and sync of a named workspace are not published', async () => {
+  const scenario = buildScenario('S7m', listedAandB);
+  await runScenario(scenario, async (mounted) => {
+    await mounted.emit('workspace.changed', { context: scenario.focus('wsl-ws') });
+    const check = async (when: string) => {
+      const posts = mounted.posts.length;
+      const statusUpdates = scenario.host.callsOf('statusBar.update').length;
+      assert.equal((await mounted.request('graph.reload', { workspaceId: WORKSPACE_A })).loaded, true);
+      assert.equal((await mounted.request('graph.sync', { workspaceId: WORKSPACE_A, mode: 'update' })).ok, true);
+      assert.deepEqual(publishedIds(mounted, posts), [], `${when}: another workspace was published`);
+      assert.equal(
+        scenario.host.callsOf('statusBar.update').length,
+        statusUpdates,
+        `${when}: the status bar must not show another workspace`
+      );
+    };
+    await check('after workspace.changed');
+    await mounted.command('graphify.refresh');
+    await check('after graphify.refresh');
+  });
+});
+
+test('S7m: moving the focus to an unlisted workspace publishes its id exactly once', async () => {
+  const scenario = buildScenario('S7m', { ...listedAandB, focusedId: WORKSPACE_B });
+  await runScenario(scenario, async (mounted) => {
+    const posts = mounted.posts.length;
+    await mounted.emit('workspace.changed', { context: scenario.focus('wsl-ws') });
+    // Orca sends the event again for changes inside the same workspace, such as a new terminal.
+    await mounted.emit('workspace.changed', { context: scenario.focus('wsl-ws') });
+    assert.deepEqual(publishedIds(mounted, posts), ['wsl-ws'], 'the panel would keep showing the previous workspace');
+    const status = scenario.host.callsOf('statusBar.update').at(-1) as { tone?: string };
+    assert.equal(status.tone, 'neutral');
+
+    await mounted.emit('workspace.changed', { context: scenario.focus(WORKSPACE_B) });
+    assert.deepEqual(publishedIds(mounted, posts), ['wsl-ws', WORKSPACE_B]);
+  });
+});
+
+// editor.open, chat.targets and agent.launch follow the same id rules as the graph requests.
+
+test('S7m: editor.open with the "none" sentinel opens the file in the focused workspace', async () => {
+  const scenario = buildScenario('S7m');
+  await runScenario(scenario, async (mounted) => {
+    fs.mkdirSync(path.join(scenario.localDir, 'src'));
+    fs.writeFileSync(path.join(scenario.localDir, 'src', 'alpha.ts'), 'export const alpha = 1;\n', 'utf8');
+    const opened = await mounted.request('editor.open', { workspaceId: 'none', sourceFile: 'src/alpha.ts' });
+    assert.equal(opened.opened, true, opened.note);
+    assert.deepEqual(scenario.host.callsOf('editor.open'), [{ workspaceId: LOCAL_ID, path: 'src/alpha.ts' }]);
+  });
+});
+
+test('S7m: editor.open with the "none" sentinel and nothing open says that no workspace is open', async () => {
+  await runScenario(buildScenario('S7m', { noFocus: true, workspaces: () => [] }), async (mounted) => {
+    const opened = await mounted.request('editor.open', { workspaceId: 'none', sourceFile: 'src/alpha.ts' });
+    assert.deepEqual({ opened: opened.opened, note: opened.note }, { opened: false, note: 'No workspace is open' });
+  });
+});
+
+test('S7m: editor.open for an unlisted id gives the same message as the graph requests', async () => {
+  const unlistedFocus = { ...onPlatform('linux'), focusedId: 'wsl-ws' };
+  const cases: Array<[ScenarioOptions, string, string]> = [
+    [onPlatform('linux'), MISSING_ID, notOpenMessage(MISSING_ID)],
+    [onPlatform('linux'), 'ssh:devbox', remoteMessage('ssh:devbox')],
+    [unlistedFocus, 'wsl-ws', FOCUSED_RUNTIME_MESSAGE]
+  ];
+  for (const [options, workspaceId, note] of cases) {
+    const scenario = buildScenario('S7m', options);
+    await runScenario(scenario, async (mounted) => {
+      const opened = await mounted.request('editor.open', { workspaceId, sourceFile: 'src/alpha.ts' });
+      assert.deepEqual({ opened: opened.opened, note: opened.note }, { opened: false, note });
+      assert.deepEqual(scenario.host.callsOf('editor.open'), []);
+    });
+  }
+});
+
+test('S7m: chat.targets and agent.launch with the "none" sentinel use the focused workspace', async () => {
+  const scenario = buildScenario('S7m');
+  await runScenario(scenario, async (mounted) => {
+    await mounted.request('chat.targets', { workspaceId: 'none' });
+    const launched = await mounted.request('agent.launch', { workspaceId: 'none', agent: 'claude', prompt: 'hi' });
+    assert.equal(launched.ok, true, launched.error);
+    assert.deepEqual(
+      {
+        agents: scenario.host.callsOf('agents.list'),
+        terminals: scenario.host.callsOf('terminal.list'),
+        launches: scenario.host.callsOf('agent.launch')
+      },
+      {
+        agents: [{ workspaceId: LOCAL_ID }],
+        terminals: [{ workspaceId: LOCAL_ID }],
+        launches: [{ workspaceId: LOCAL_ID, agent: 'claude', prompt: 'hi' }]
+      },
+      'the host must never receive "none" as a workspace id'
+    );
+  });
+});
+
+test('S7m: chat.targets and agent.launch never send "none" to the host when nothing is open', async () => {
+  const scenario = buildScenario('S7m', { noFocus: true, workspaces: () => [] });
+  await runScenario(scenario, async (mounted) => {
+    await mounted.request('chat.targets', { workspaceId: 'none' });
+    const launched = await mounted.request('agent.launch', { workspaceId: 'none', agent: 'claude', prompt: 'hi' });
+    assert.deepEqual(
+      {
+        agents: scenario.host.callsOf('agents.list'),
+        terminals: scenario.host.callsOf('terminal.list'),
+        launches: scenario.host.callsOf('agent.launch'),
+        launch: { ok: launched.ok, error: launched.error }
+      },
+      { agents: [{}], terminals: [], launches: [], launch: { ok: false, error: 'No workspace is open' } }
+    );
+  });
 });
 
 test('S9: a hanging share gives the runtime message within the bound and is not read again', async () => {

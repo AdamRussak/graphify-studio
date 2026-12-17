@@ -177,22 +177,27 @@ export function buildScenario(id: ScenarioId, opts: ScenarioOptions = {}) {
   writeDistros(distroRoot, config.distros ?? {});
   if (config.legacyDistros) writeDistros(legacyRoot, config.legacyDistros);
 
+  const readContext = () =>
+    config.noFocus
+      ? null
+      : {
+          ...(config.focusedId === null ? {} : { workspaceId: config.focusedId ?? DERIVED_ID }),
+          branch: 'main',
+          displayName: FOCUSED_NAME,
+          terminals: []
+        };
   const results = {
-    'workspace.readContext': () =>
-      config.noFocus
-        ? null
-        : {
-            ...(config.focusedId === null ? {} : { workspaceId: config.focusedId ?? DERIVED_ID }),
-            branch: 'main',
-            displayName: FOCUSED_NAME,
-            terminals: []
-          },
+    'workspace.readContext': readContext,
     'workspace.list': () => ({ workspaces: config.workspaces?.(localDir) ?? [], truncated: false }),
     'project.list': () => {
       if (config.projectListFails) throw new Error('project.list failed');
       return { projects: config.projects ?? [], truncated: false };
     },
-    'statusBar.update': () => ({ ok: true })
+    'statusBar.update': () => ({ ok: true }),
+    'editor.open': () => ({ opened: true }),
+    'agents.list': () => ({ agents: [] }),
+    'terminal.list': () => ({ terminals: [], truncated: false }),
+    'agent.launch': () => ({ terminalId: 'term-launched' })
   };
 
   if (config.probe === null) {
@@ -210,12 +215,25 @@ export function buildScenario(id: ScenarioId, opts: ScenarioOptions = {}) {
   return {
     results,
     host: mockHost({
-      capabilities: ['workspace:read', 'workspace:write', 'storage:own', 'settings:own'],
+      capabilities: [
+        'workspace:read',
+        'workspace:write',
+        'storage:own',
+        'settings:own',
+        'agent:read',
+        'terminal:send',
+        'agent:launch'
+      ],
       settings: { graphPath: 'graphify-out/graph.json', defaultLens: 'map' },
       results
     }),
     localDir,
     distroRoot,
+    /** Moves the focus and returns the context that Orca sends with workspace.changed. */
+    focus: (id: string) => {
+      config.focusedId = id;
+      return readContext();
+    },
     /** True once the fake graphify CLI has been spawned. */
     graphifyRan: () => fs.existsSync(marker),
     cleanup: () => {
