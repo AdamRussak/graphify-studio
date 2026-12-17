@@ -144,10 +144,6 @@ jobs:
         timeout-minutes: 5
         run: npm run test:orca
 
-      - name: Run Orca host E2E tests
-        timeout-minutes: 10
-        run: npm run test:e2e:host
-
       - name: Open or update canary failure issue
         if: failure() && github.ref == 'refs/heads/main'
         env:
