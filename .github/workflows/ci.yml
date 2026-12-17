@@ -89,6 +89,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # packages/core/dist is gitignored. hosts/vscode tests import
+      # @graphify-studio/core, which resolves to that dist, and core's build
+      # needs the protocol declarations first.
+      - name: Build protocol and core
+        run: npm run build:protocol && npm run build:core
+
       - name: Run unit tests
         run: npm run test:unit
 
