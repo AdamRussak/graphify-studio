@@ -338,7 +338,7 @@ describe('createWslDistroLister (issue #3 bounded, cached share listing)', () =>
     expect(readdir).toHaveBeenCalledTimes(2);
   });
 
-  it('reuses the empty result of a listing that timed out instead of starting more hanging reads', async () => {
+  it('shares a listing that timed out instead of starting more hanging reads', async () => {
     const create = exported<CreateLister>('createWslDistroLister');
     const readdir = vi.fn((_root: string) => never<ShareEntry[]>());
     const list = create({ readdir, timeoutMs: 30, ttlMs: 60_000 });
@@ -346,6 +346,18 @@ describe('createWslDistroLister (issue #3 bounded, cached share listing)', () =>
     const reads = readdir.mock.calls.length;
     expect(await within(1000, list())).toEqual([]);
     expect(readdir).toHaveBeenCalledTimes(reads);
+  });
+
+  it('does not cache [] from a timeout, and caches the listing once it arrives late', async () => {
+    const create = exported<CreateLister>('createWslDistroLister');
+    let finish: (entries: ShareEntry[]) => void = () => {};
+    const readdir = vi.fn((_root: string) => new Promise<ShareEntry[]>((resolve) => (finish = resolve)));
+    const list = create({ readdir, timeoutMs: 30, ttlMs: 60_000 });
+    expect(await within(1000, list())).toEqual([]);
+    finish(dirs('Debian'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(await within(1000, list())).toEqual([{ distro: 'Debian', root: LOCALHOST }]);
+    expect(readdir).toHaveBeenCalledTimes(1);
   });
 });
 

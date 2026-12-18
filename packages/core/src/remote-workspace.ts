@@ -86,6 +86,8 @@ function pathIsReachable(workspacePath: string): boolean {
 const WSL_LOCALHOST_ROOT = '\\\\wsl.localhost\\';
 const WSL_LEGACY_ROOT = '\\\\wsl$\\';
 const DEFAULT_LISTING_TIMEOUT_MS = 2000;
+/** A cold start of WSL can take several seconds; the lister caches the late result. */
+const WSL_EXE_LIST_TIMEOUT_MS = 15_000;
 const DEFAULT_LISTING_TTL_MS = 30_000;
 
 export interface WslDistroEntry {
@@ -206,8 +208,9 @@ async function resolveWorkspaceIdFsPathInner(
 /**
  * Lists WSL distros under `\\wsl.localhost\`, then `\\wsl$\` when that share
  * cannot be read. Never rejects: errors and timeouts yield `[]`. The returned
- * function caches every result, including a timed-out empty list, for `ttlMs`
- * and shares one listing that is already in flight.
+ * function caches every finished listing for `ttlMs` and shares one listing
+ * that is already in flight. A timeout does not cache `[]`: the listing keeps
+ * running, and its result is cached once it arrives.
  *
  * The default readdir is `fs.promises.readdir`. A real Windows share is not
  * exercised in this repo's tests.
@@ -224,8 +227,9 @@ export function createWslDistroLister(
 
   return function listWslDistros(): Promise<WslDistroEntry[]> {
     if (cached && Date.now() - cached.at < ttlMs) return Promise.resolve(cached.value);
-    if (inflight) return inflight;
-    inflight = withTimeout(readShares(readdir, listFallback), timeoutMs, [] as WslDistroEntry[])
+    // The listing keeps running after a timeout, so a slow cold start of WSL still fills the cache.
+    inflight ??= readShares(readdir, listFallback)
+      .catch(() => [] as WslDistroEntry[])
       .then((value) => {
         cached = { at: Date.now(), value };
         return value;
@@ -233,7 +237,7 @@ export function createWslDistroLister(
       .finally(() => {
         inflight = null;
       });
-    return inflight;
+    return withTimeout(inflight, timeoutMs, [] as WslDistroEntry[]);
   };
 }
 
@@ -380,7 +384,7 @@ async function readShares(
 async function listDistrosWithWslExe(): Promise<WslDistroEntry[]> {
   const wslExe = resolveWslExe();
   if (!wslExe) return [];
-  const result = await execFileText(wslExe, ['--list', '--quiet'], { timeoutMs: 3000, utf16: true });
+  const result = await execFileText(wslExe, ['--list', '--quiet'], { timeoutMs: WSL_EXE_LIST_TIMEOUT_MS, utf16: true });
   if (result.error) return [];
   return result.stdout
     .split(/\r?\n/)
