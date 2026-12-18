@@ -146,8 +146,14 @@ export function createVscodeBridge(
 
         pending.set(id, {
           resolve: (val) => {
-            const res = val as { saved?: boolean } | undefined;
-            resolve({ saved: Boolean(res?.saved) });
+            const res =
+              val && typeof val === 'object'
+                ? (val as { saved?: boolean; cancelled?: boolean; error?: unknown })
+                : {};
+            const result: SaveExportResult = { saved: Boolean(res.saved) };
+            if (res.cancelled === true) result.cancelled = true;
+            if (typeof res.error === 'string') result.error = res.error;
+            resolve(result);
           },
           reject,
           timer
