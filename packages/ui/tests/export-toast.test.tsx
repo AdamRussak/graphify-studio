@@ -1,14 +1,14 @@
 // @vitest-environment jsdom
 // Issue #8: when an export is not saved for any reason other than the person cancelling
 // the dialog, the map (PNG) and DAG (SVG) lenses must toast why. On cancel there is no
-// "Exported" toast.
+// toast at all (neither "Exported" nor "Export failed"), in Orca or VS Code.
 //
 // saveExport result shape: `{ saved: boolean; cancelled?: boolean; error?: string }`.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { GraphSummary, HostBridge, MacroPageResult } from '@graphify-studio/protocol';
-import { createDevBridge } from '../src/bridge/index.js';
+import type { ExportPayload, GraphSummary, HostBridge, MacroPageResult } from '@graphify-studio/protocol';
+import { createDevBridge, createVscodeBridge } from '../src/bridge/index.js';
 import { FlowDagLens } from '../src/components/FlowDagLens.js';
 import { SigmaMapLens } from '../src/components/SigmaMapLens.js';
 
@@ -42,7 +42,7 @@ vi.mock('@xyflow/react', () => ({
 }));
 
 type SaveExportResult = { saved: boolean; cancelled?: boolean; error?: string };
-type SaveExport = () => Promise<SaveExportResult>;
+type SaveExport = (payload: ExportPayload) => Promise<SaveExportResult>;
 
 const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -195,9 +195,32 @@ describe.each(lenses)('$name toasts (issue #8, E)', ({ run }) => {
     expect(toasts.some((t) => t.includes('VS Code saveExport timeout'))).toBe(true);
   });
 
-  it('shows no "Exported" toast when the person cancels', async () => {
+  it('shows no toast at all when the person cancels', async () => {
     const { toasts, save } = await run(async () => ({ saved: false, cancelled: true }));
     expect(save).toHaveBeenCalledTimes(1);
-    expect(toasts.some((t) => t.startsWith('Exported'))).toBe(false);
+    expect(toasts).toEqual([]);
+  });
+
+  it('shows no toast at all when the person cancels the VS Code save dialog', async () => {
+    // Real VS Code bridge; the host answers a cancelled dialog with { saved: false, cancelled: true }.
+    const bridge = createVscodeBridge(
+      () => ({
+        postMessage: (msg: unknown) => {
+          const record = msg as { type?: string; id?: string };
+          if (record.type !== 'save-export') return;
+          setTimeout(() => {
+            window.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'rpc-result', id: record.id, result: { saved: false, cancelled: true } }
+              })
+            );
+          }, 0);
+        }
+      }),
+      'panel'
+    );
+    const { toasts, save } = await run((payload) => bridge.saveExport(payload) as Promise<SaveExportResult>);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(toasts).toEqual([]);
   });
 });
