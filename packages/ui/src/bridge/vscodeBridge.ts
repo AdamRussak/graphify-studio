@@ -1,6 +1,7 @@
 import type {
   ExportPayload,
   GraphifyHostEvent,
+  SaveExportResult,
   GraphifyRpcMap,
   GraphifyRpcMethod,
   GraphNavigatePayload,
@@ -135,9 +136,9 @@ export function createVscodeBridge(
         listeners.delete(handler);
       };
     },
-    async saveExport(payload: ExportPayload): Promise<{ saved: boolean }> {
+    async saveExport(payload: ExportPayload): Promise<SaveExportResult> {
       const id = `export_${++seq}_${Date.now()}`;
-      return new Promise<{ saved: boolean }>((resolve, reject) => {
+      return new Promise<SaveExportResult>((resolve, reject) => {
         const timer = setTimeout(() => {
           pending.delete(id);
           reject(new Error('VS Code saveExport timeout'));
@@ -145,8 +146,14 @@ export function createVscodeBridge(
 
         pending.set(id, {
           resolve: (val) => {
-            const res = val as { saved?: boolean } | undefined;
-            resolve({ saved: Boolean(res?.saved) });
+            const res =
+              val && typeof val === 'object'
+                ? (val as { saved?: boolean; cancelled?: boolean; error?: unknown })
+                : {};
+            const result: SaveExportResult = { saved: Boolean(res.saved) };
+            if (res.cancelled === true) result.cancelled = true;
+            if (typeof res.error === 'string') result.error = res.error;
+            resolve(result);
           },
           reject,
           timer

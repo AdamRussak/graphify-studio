@@ -12,6 +12,7 @@ import type {
   CycleInfo,
   EditorOpenResult,
   ExportPayload,
+  SaveExportResult,
   GodNodeInfo,
   GraphNavigatePayload,
   GraphSummary,
@@ -842,7 +843,7 @@ export function createDevBridge(surface: 'panel' | 'editor' = 'panel'): HostBrid
         listeners.delete(handler);
       };
     },
-    async saveExport(payload: ExportPayload): Promise<{ saved: boolean }> {
+    async saveExport(payload: ExportPayload): Promise<SaveExportResult> {
       if (typeof document !== 'undefined' && typeof URL.createObjectURL === 'function') {
         const blob =
           payload.encoding === 'base64'

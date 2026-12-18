@@ -10,6 +10,7 @@ import Graph from 'graphology';
 import { Maximize2, Pin, Waypoints, ZoomIn, ZoomOut } from 'lucide-react';
 import Sigma from 'sigma';
 import { compositeCanvasesToPngBase64 } from '../utils/exportHelpers.js';
+import { saveExportWithToast } from '../utils/saveExportToast.js';
 
 interface SigmaMapLensProps {
   bridge: HostBridge;
@@ -512,15 +513,18 @@ export function SigmaMapLens({
       onToast('Unable to compose PNG from WebGL canvas.');
       return;
     }
-    const res = await bridge.saveExport({
-      filename: `graphify-map-${workspaceId}.png`,
-      mimeType: 'image/png',
-      content: base64,
-      encoding: 'base64'
-    });
-    if (res.saved) {
-      onToast(`Exported graphify-map-${workspaceId}.png`);
-    }
+    const filename = `graphify-map-${workspaceId}.png`;
+    await saveExportWithToast(
+      () =>
+        bridge.saveExport({
+          filename,
+          mimeType: 'image/png',
+          content: base64,
+          encoding: 'base64'
+        }),
+      filename,
+      onToast
+    );
   }, [bridge, workspaceId, onToast]);
 
   useEffect(() => {
