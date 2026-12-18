@@ -18,6 +18,7 @@ import {
 import ELK from 'elkjs/lib/elk.bundled.js';
 import { Maximize2 } from 'lucide-react';
 import { serializeDagToSvg } from '../utils/exportHelpers.js';
+import { saveExportWithToast } from '../utils/saveExportToast.js';
 import { applyElkLayout, toFlowElements, type FlowNodeCardData } from '../utils/flowTransform.js';
 import { ChatTransferMenu } from './ChatTransferMenu.js';
 import { GraphNodeCard } from './GraphNodeCard.js';
@@ -220,15 +221,18 @@ export function FlowDagLens({
 
   const handleExportSvg = useCallback(async () => {
     const svg = serializeDagToSvg(flowNodes, flowEdges, `Graphify ${mode.toUpperCase()} DAG`);
-    const res = await bridge.saveExport({
-      filename: `graphify-${mode}-${workspaceId}.svg`,
-      mimeType: 'image/svg+xml',
-      content: svg,
-      encoding: 'utf8'
-    });
-    if (res.saved) {
-      onToast(`Exported graphify-${mode}-${workspaceId}.svg`);
-    }
+    const filename = `graphify-${mode}-${workspaceId}.svg`;
+    await saveExportWithToast(
+      () =>
+        bridge.saveExport({
+          filename,
+          mimeType: 'image/svg+xml',
+          content: svg,
+          encoding: 'utf8'
+        }),
+      filename,
+      onToast
+    );
   }, [flowNodes, flowEdges, mode, bridge, workspaceId, onToast]);
 
   useEffect(() => {
