@@ -1065,17 +1065,17 @@ var require_unweighted = __commonJS({
         }
       }
       if (!found) return null;
-      var path6 = [];
+      var path8 = [];
       while (neighbor) {
-        path6.unshift(neighbor);
+        path8.unshift(neighbor);
         neighbor = predecessor[neighbor];
       }
-      neighbor = successor[path6[path6.length - 1]];
+      neighbor = successor[path8[path8.length - 1]];
       while (neighbor) {
-        path6.push(neighbor);
+        path8.push(neighbor);
         neighbor = successor[neighbor];
       }
-      return path6.length ? path6 : null;
+      return path8.length ? path8 : null;
     }
     function singleSource(graph, source) {
       if (!isGraph(graph))
@@ -1937,7 +1937,7 @@ var require_astar = __commonJS({
       var entry;
       var dist;
       var parent;
-      var path6;
+      var path8;
       var node;
       var qcost;
       var h;
@@ -1967,14 +1967,14 @@ var require_astar = __commonJS({
         dist = item[3];
         parent = item[4];
         if (curnode === target) {
-          path6 = [curnode];
+          path8 = [curnode];
           node = parent;
           while (node !== null) {
-            path6.push(node);
+            path8.push(node);
             node = explored[node];
           }
-          path6.reverse();
-          return path6;
+          path8.reverse();
+          return path8;
         }
         if (explored.hasOwnProperty(curnode)) {
           if (explored[curnode] === null) continue;
@@ -2008,8 +2008,8 @@ var require_graphology_shortest_path = __commonJS({
 });
 
 // src/worker.ts
-import fs5 from "node:fs";
-import path5 from "node:path";
+import fs6 from "node:fs";
+import path7 from "node:path";
 
 // ../../packages/core/dist/loader.js
 import { execFileSync } from "node:child_process";
@@ -7086,26 +7086,26 @@ var GraphIndex = class _GraphIndex {
       const rotated = [...cycle.slice(minIdx), ...cycle.slice(0, minIdx)];
       return rotated.join(" -> ");
     };
-    const dfs = (start, curr, path6, visited) => {
+    const dfs = (start, curr, path8, visited) => {
       if (cycles.length >= top)
         return;
       const neighbors = adj.get(curr);
       if (!neighbors)
         return;
       for (const next of neighbors) {
-        if (next === start && path6.length >= 2) {
-          const key = canonicalKey(path6);
+        if (next === start && path8.length >= 2) {
+          const key = canonicalKey(path8);
           if (!seenKeys.has(key)) {
             seenKeys.add(key);
-            cycles.push({ files: [...path6, start], length: path6.length });
+            cycles.push({ files: [...path8, start], length: path8.length });
           }
           continue;
         }
-        if (!visited.has(next) && next > start && path6.length < maxLength) {
+        if (!visited.has(next) && next > start && path8.length < maxLength) {
           visited.add(next);
-          path6.push(next);
-          dfs(start, next, path6, visited);
-          path6.pop();
+          path8.push(next);
+          dfs(start, next, path8, visited);
+          path8.pop();
           visited.delete(next);
         }
       }
@@ -7616,49 +7616,78 @@ var GraphIndex = class _GraphIndex {
 };
 
 // ../../packages/core/dist/runner.js
+import fs3 from "node:fs";
+import os from "node:os";
+import path3 from "node:path";
+
+// ../../packages/core/dist/exec.js
 import { execFile } from "node:child_process";
 import fs2 from "node:fs";
-import os from "node:os";
 import path2 from "node:path";
-var inFlightRepos = /* @__PURE__ */ new Set();
-var SYNC_TIMEOUT_MS = 115e3;
-var MAX_OUTPUT_CHARS = 3e3;
-function augmentedPath(currentPath = process.env.PATH ?? "") {
-  const home = os.homedir();
-  const candidates = [
-    path2.join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin"
-  ];
-  const parts = currentPath.split(path2.delimiter).filter(Boolean);
-  for (const dir of candidates) {
-    if (!parts.includes(dir))
-      parts.unshift(dir);
-  }
-  return parts.join(path2.delimiter);
+function execFileText(file, args, options) {
+  return new Promise((resolve) => {
+    execFile(file, args, {
+      cwd: options.cwd,
+      env: options.env,
+      timeout: options.timeoutMs,
+      maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
+      windowsHide: true,
+      encoding: "buffer"
+    }, (error, stdout, stderr) => resolve({ stdout: decode(stdout, options.utf16), stderr: decode(stderr, options.utf16), error }));
+  });
 }
-function resolveGraphifyBin() {
-  const override = process.env.GRAPHIFY_BIN?.trim();
-  if (override) {
-    if (path2.isAbsolute(override)) {
-      return fs2.existsSync(override) ? override : null;
-    }
-    return override;
-  }
-  const home = os.homedir();
-  const searchDirs = [
-    ...(process.env.PATH ?? "").split(path2.delimiter).filter(Boolean),
-    path2.join(home, ".local", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin"
-  ];
-  const exeName = process.platform === "win32" ? "graphify.exe" : "graphify";
-  for (const dir of searchDirs) {
-    const full = path2.join(dir, exeName);
+function decode(output, utf16) {
+  if (!output)
+    return "";
+  if (typeof output === "string")
+    return output;
+  return utf16 ? output.toString("utf16le").replace(/\0/g, "") : output.toString("utf8");
+}
+function findExecutable(name, dirs) {
+  for (const dir of dirs) {
+    if (!dir || !path2.isAbsolute(dir))
+      continue;
+    const full = path2.join(dir, name);
     if (fs2.existsSync(full))
       return full;
   }
   return null;
+}
+function pathDirs() {
+  return (process.env.PATH ?? "").split(path2.delimiter).filter(Boolean);
+}
+function resolveWslExe() {
+  if (process.platform !== "win32")
+    return null;
+  const systemRoot = process.env.SystemRoot || process.env.windir || "C:\\Windows";
+  return findExecutable("wsl.exe", [path2.join(systemRoot, "System32"), ...pathDirs()]);
+}
+
+// ../../packages/core/dist/runner.js
+var inFlightRepos = /* @__PURE__ */ new Set();
+var SYNC_TIMEOUT_MS = 115e3;
+var MAX_OUTPUT_CHARS = 3e3;
+function extraBinDirs() {
+  return [path3.join(os.homedir(), ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin"];
+}
+function augmentedPath(currentPath = process.env.PATH ?? "") {
+  const parts = currentPath.split(path3.delimiter).filter(Boolean);
+  for (const dir of extraBinDirs()) {
+    if (!parts.includes(dir))
+      parts.unshift(dir);
+  }
+  return parts.join(path3.delimiter);
+}
+function resolveGraphifyBin() {
+  const override = process.env.GRAPHIFY_BIN?.trim();
+  if (override) {
+    if (path3.isAbsolute(override)) {
+      return fs3.existsSync(override) ? override : null;
+    }
+    return override;
+  }
+  const exeName = process.platform === "win32" ? "graphify.exe" : "graphify";
+  return findExecutable(exeName, [...pathDirs(), ...extraBinDirs()]);
 }
 function truncateTail(text) {
   const trimmed = text.trim();
@@ -7666,69 +7695,58 @@ function truncateTail(text) {
     return trimmed;
   return trimmed.slice(trimmed.length - MAX_OUTPUT_CHARS);
 }
-async function runGraphifySync(repoDir, mode = "update", relativeGraphPath = "graphify-out/graph.json") {
-  const startedAt = Date.now();
-  const resolvedRepo = path2.resolve(repoDir);
-  const graphFile = resolveGraphFilePath(resolvedRepo, relativeGraphPath);
-  const effectiveMode = mode === "update" && !fs2.existsSync(graphFile) ? "extract" : mode;
-  const args = effectiveMode === "extract" ? ["extract", ".", "--code-only"] : ["update", "."];
-  const command = `graphify ${args.join(" ")}`;
-  if (inFlightRepos.has(resolvedRepo)) {
-    return {
-      ok: false,
-      mode: effectiveMode,
-      durationMs: 0,
-      command,
-      error: "A graphify scan is already running for this workspace."
-    };
+function graphifyArgs(mode, graphFile) {
+  const effective = mode === "update" && !fs3.existsSync(graphFile) ? "extract" : mode;
+  return { mode: effective, args: effective === "extract" ? ["extract", ".", "--code-only"] : ["update", "."] };
+}
+async function runGraphifyProcess(key, mode, command, run) {
+  if (inFlightRepos.has(key)) {
+    return { ok: false, mode, durationMs: 0, command, error: "A graphify scan is already running for this workspace." };
   }
+  const startedAt = Date.now();
+  inFlightRepos.add(key);
+  try {
+    const result = await run();
+    const durationMs = Date.now() - startedAt;
+    const output = truncateTail([result.stdout, result.stderr].filter(Boolean).join("\n")) || void 0;
+    if (result.error) {
+      return { ok: false, mode, durationMs, command, output, error: result.error.message || `graphify ${mode} failed` };
+    }
+    return { ok: true, mode, durationMs, command, output };
+  } finally {
+    inFlightRepos.delete(key);
+  }
+}
+async function runGraphifySync(repoDir, mode = "update", relativeGraphPath = "graphify-out/graph.json") {
+  const resolvedRepo = path3.resolve(repoDir);
+  const graphify = graphifyArgs(mode, resolveGraphFilePath(resolvedRepo, relativeGraphPath));
+  const command = `graphify ${graphify.args.join(" ")}`;
   const bin = resolveGraphifyBin();
   if (!bin) {
     return {
       ok: false,
-      mode: effectiveMode,
-      durationMs: Date.now() - startedAt,
+      mode: graphify.mode,
+      durationMs: 0,
       command,
       error: 'graphify CLI not found. Install with: uv tool install "graphifyy[leiden,watch]"'
     };
   }
-  inFlightRepos.add(resolvedRepo);
-  try {
-    const result = await new Promise((resolve) => {
-      execFile(bin, args, {
-        cwd: resolvedRepo,
-        timeout: SYNC_TIMEOUT_MS,
-        maxBuffer: 4 * 1024 * 1024,
-        env: {
-          ...process.env,
-          PATH: augmentedPath(process.env.PATH)
-        }
-      }, (err, stdout, stderr) => {
-        resolve({ stdout: stdout ?? "", stderr: stderr ?? "", err });
-      });
-    });
-    const durationMs = Date.now() - startedAt;
-    const combined = truncateTail([result.stdout, result.stderr].filter(Boolean).join("\n"));
-    if (result.err) {
-      return {
-        ok: false,
-        mode: effectiveMode,
-        durationMs,
-        command,
-        output: combined || void 0,
-        error: result.err.message || `graphify ${effectiveMode} failed`
-      };
-    }
-    return {
-      ok: true,
-      mode: effectiveMode,
-      durationMs,
-      command,
-      output: combined || void 0
-    };
-  } finally {
-    inFlightRepos.delete(resolvedRepo);
+  return runGraphifyProcess(resolvedRepo, graphify.mode, command, () => execFileText(bin, graphify.args, {
+    cwd: resolvedRepo,
+    timeoutMs: SYNC_TIMEOUT_MS,
+    env: { ...process.env, PATH: augmentedPath(process.env.PATH) }
+  }));
+}
+async function runGraphifyInWsl(distro, linuxPath, fsGraphFile, mode = "update") {
+  const graphify = graphifyArgs(mode, fsGraphFile);
+  const command = `graphify ${graphify.args.join(" ")}`;
+  const wslExe = resolveWslExe();
+  if (!wslExe || !/^[A-Za-z0-9._-]+$/.test(distro) || !linuxPath.startsWith("/") || linuxPath.split("/").includes("..")) {
+    return { ok: false, mode: graphify.mode, durationMs: 0, command, error: "Cannot run graphify in this WSL workspace." };
   }
+  const args = graphify.args.join(" ");
+  const script = `if command -v graphify >/dev/null 2>&1; then exec graphify ${args}; else exec "$HOME/.local/bin/graphify" ${args}; fi`;
+  return runGraphifyProcess(`wsl:${distro}:${linuxPath}`, graphify.mode, command, () => execFileText(wslExe, ["-d", distro, "--cd", linuxPath, "--", "bash", "-lc", script], { timeoutMs: SYNC_TIMEOUT_MS }));
 }
 
 // ../../packages/core/dist/context-packet.js
@@ -7973,10 +7991,10 @@ function buildContextPacket(index, req) {
 }
 
 // ../../packages/core/dist/nav-bridge.js
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import os2 from "node:os";
-import path3 from "node:path";
-var NAV_BRIDGE_FILE = path3.join(os2.tmpdir(), "graphify-studio-nav.json");
+import path4 from "node:path";
+var NAV_BRIDGE_FILE = path4.join(os2.tmpdir(), "graphify-studio-nav.json");
 var ALLOWED_LENSES = /* @__PURE__ */ new Set(["map", "dag", "radar"]);
 var ALLOWED_DAG_MODES = /* @__PURE__ */ new Set(["community", "ego", "blast", "path"]);
 function sanitizeNavPayload(raw) {
@@ -8016,10 +8034,10 @@ function sanitizeNavPayload(raw) {
   return clean;
 }
 function readNavSignal(filePath = NAV_BRIDGE_FILE) {
-  if (!fs3.existsSync(filePath))
+  if (!fs4.existsSync(filePath))
     return null;
   try {
-    const raw = JSON.parse(fs3.readFileSync(filePath, "utf8"));
+    const raw = JSON.parse(fs4.readFileSync(filePath, "utf8"));
     if (typeof raw?.ts !== "number" || !Number.isFinite(raw.ts))
       return null;
     const payload = sanitizeNavPayload(raw.payload);
@@ -8032,8 +8050,8 @@ function readNavSignal(filePath = NAV_BRIDGE_FILE) {
 }
 
 // ../../packages/core/dist/remote-workspace.js
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 function resolveWorkspaceFsPath(workspacePath, hostId, platform = process.platform) {
   if (hostId == null || hostId.length === 0 || hostId === "local") {
     return workspacePath;
@@ -8081,7 +8099,7 @@ function toWslUnc(distro, workspacePath) {
 }
 function pathIsReachable(workspacePath) {
   try {
-    return fs4.existsSync(workspacePath);
+    return fs5.existsSync(workspacePath);
   } catch {
     return false;
   }
@@ -8089,6 +8107,7 @@ function pathIsReachable(workspacePath) {
 var WSL_LOCALHOST_ROOT = "\\\\wsl.localhost\\";
 var WSL_LEGACY_ROOT = "\\\\wsl$\\";
 var DEFAULT_LISTING_TIMEOUT_MS = 2e3;
+var WSL_EXE_LIST_TIMEOUT_MS = 15e3;
 var DEFAULT_LISTING_TTL_MS = 3e4;
 function parseWorkspaceIdPath(workspaceId) {
   const separator = workspaceId.indexOf("::");
@@ -8134,6 +8153,7 @@ async function resolveWorkspaceIdFsPathInner(workspaceId, hostId, relativeGraphP
 }
 function createWslDistroLister(options) {
   const readdir = options?.readdir ?? defaultReaddir;
+  const listFallback = options?.listFallback ?? listDistrosWithWslExe;
   const timeoutMs = options?.timeoutMs ?? DEFAULT_LISTING_TIMEOUT_MS;
   const ttlMs = options?.ttlMs ?? DEFAULT_LISTING_TTL_MS;
   let cached = null;
@@ -8141,15 +8161,13 @@ function createWslDistroLister(options) {
   return function listWslDistros() {
     if (cached && Date.now() - cached.at < ttlMs)
       return Promise.resolve(cached.value);
-    if (inflight)
-      return inflight;
-    inflight = withTimeout(readShares(readdir), timeoutMs, []).then((value) => {
+    inflight ??= readShares(readdir, listFallback).catch(() => []).then((value) => {
       cached = { at: Date.now(), value };
       return value;
     }).finally(() => {
       inflight = null;
     });
-    return inflight;
+    return withTimeout(inflight, timeoutMs, []);
   };
 }
 function sharedWslDistroLister() {
@@ -8175,7 +8193,7 @@ function isSafePosixAbsolute(workspacePath) {
   return sawName;
 }
 function isSafeRelativeGraphPath(relativeGraphPath) {
-  if (!relativeGraphPath || path4.isAbsolute(relativeGraphPath))
+  if (!relativeGraphPath || path5.isAbsolute(relativeGraphPath))
     return false;
   if (relativeGraphPath.startsWith("\\") || /^[A-Za-z]:/.test(relativeGraphPath))
     return false;
@@ -8214,13 +8232,13 @@ function workspaceDirectory(distro, shareRoot, workspacePath, distroRoot) {
   const segments = workspacePath.split("/").filter((segment) => segment.length > 0);
   const base = distroRoot ? distroRoot(distro, shareRoot) : `${shareRoot}${distro}`;
   if (distroRoot)
-    return path4.join(base, ...segments);
+    return path5.join(base, ...segments);
   return `${base}\\${segments.join("\\")}`;
 }
 function graphFilePath(fsPath, relativeGraphPath, customRoot) {
   const segments = relativeGraphPath.split(/[/\\]+/).filter((segment) => segment.length > 0);
   if (customRoot)
-    return path4.join(fsPath, ...segments);
+    return path5.join(fsPath, ...segments);
   return `${fsPath}\\${segments.join("\\")}`;
 }
 async function callExists(exists, fsPath) {
@@ -8232,7 +8250,7 @@ async function callExists(exists, fsPath) {
 }
 async function defaultExists(fsPath) {
   try {
-    await fs4.promises.access(fsPath);
+    await fs5.promises.access(fsPath);
     return true;
   } catch {
     return false;
@@ -8265,15 +8283,26 @@ function normalizeDistroEntry(item) {
   return { distro: item.distro, root: item.root };
 }
 async function defaultReaddir(root) {
-  const entries = await fs4.promises.readdir(root, { withFileTypes: true });
+  const entries = await fs5.promises.readdir(root, { withFileTypes: true });
   return entries;
 }
-async function readShares(readdir) {
+async function readShares(readdir, listFallback) {
   const primary = await readShare(readdir, WSL_LOCALHOST_ROOT);
   if (primary !== null)
     return primary;
   const legacy = await readShare(readdir, WSL_LEGACY_ROOT);
-  return legacy ?? [];
+  if (legacy !== null)
+    return legacy;
+  return listFallback();
+}
+async function listDistrosWithWslExe() {
+  const wslExe = resolveWslExe();
+  if (!wslExe)
+    return [];
+  const result = await execFileText(wslExe, ["--list", "--quiet"], { timeoutMs: WSL_EXE_LIST_TIMEOUT_MS, utf16: true });
+  if (result.error)
+    return [];
+  return result.stdout.split(/\r?\n/).map((name) => name.trim()).filter(isSafeDistroName).map((distro) => ({ distro, root: WSL_LOCALHOST_ROOT }));
 }
 async function readShare(readdir, root) {
   try {
@@ -8308,6 +8337,81 @@ function withTimeout(work, ms, fallback) {
     const timer = setTimeout(() => finish(fallback), ms);
     work.then((value) => finish(value), () => finish(fallback));
   });
+}
+
+// ../../packages/core/dist/orca-cli.js
+import os3 from "node:os";
+import path6 from "node:path";
+var ORCA_CLI_TIMEOUT_MS = 2e4;
+var ENVIRONMENT_TTL_MS = 3e4;
+var WSL_HOST_PREFIX = "runtime:wsl%3A";
+var ORCA_CLI_TARGET = "orca-cli:";
+function resolveOrcaCli() {
+  if (process.platform !== "win32")
+    return null;
+  const localAppData = process.env.LOCALAPPDATA || path6.join(os3.homedir(), "AppData", "Local");
+  return findExecutable("orca.exe", [...pathDirs(), path6.join(localAppData, "Programs", "orca", "resources", "bin")]);
+}
+async function orcaCliJson(args, timeoutMs = ORCA_CLI_TIMEOUT_MS) {
+  const cli = resolveOrcaCli();
+  if (!cli)
+    throw new Error("Orca CLI (orca.exe) not found");
+  const res = await execFileText(cli, [...args, "--json"], { timeoutMs });
+  let parsed = null;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch {
+    parsed = null;
+  }
+  if (parsed?.ok)
+    return parsed.result;
+  throw new Error(parsed?.error?.message || res.stderr.trim() || res.error?.message || `orca ${args[0]} failed`);
+}
+var environments = /* @__PURE__ */ new Map();
+async function orcaWslEnvironment(distro) {
+  const id = `wsl:${distro.toLowerCase()}`;
+  const cached = environments.get(id);
+  if (cached && Date.now() - cached.at < ENVIRONMENT_TTL_MS)
+    return cached.name;
+  const result = await orcaCliJson([
+    "host",
+    "list",
+    "--include-wsl"
+  ]);
+  const name = result.hosts?.find((host) => host.kind === "environment" && host.id?.toLowerCase() === id)?.name ?? null;
+  if (name)
+    environments.set(id, { at: Date.now(), name });
+  else
+    environments.delete(id);
+  return name;
+}
+function wslDistroOf(workspace, platform = process.platform) {
+  if (!workspace?.idDerived || platform !== "win32")
+    return null;
+  if (!workspace.hostId?.startsWith(WSL_HOST_PREFIX))
+    return null;
+  try {
+    return decodeURIComponent(workspace.hostId.slice(WSL_HOST_PREFIX.length)) || null;
+  } catch {
+    return null;
+  }
+}
+async function sendCliChat(scope, target, text, enter) {
+  const ref = target.id.slice(ORCA_CLI_TARGET.length);
+  const fail = (error) => ({ ok: false, delivery: "terminal", targetLabel: target.label, error });
+  try {
+    if (ref.startsWith("agent:")) {
+      if (!enter)
+        return fail("This agent runs in WSL and only takes sent messages. Use Send Now or Copy Context.");
+      await orcaCliJson(["agent", "send", `--id=${ref.slice("agent:".length)}`, `--text=${text}`, ...scope.environment]);
+    } else {
+      const args = ["terminal", "send", "--terminal", ref.slice("terminal:".length), `--text=${text}`];
+      await orcaCliJson([...args, ...enter ? ["--enter"] : [], ...scope.environment]);
+    }
+    return { ok: true, delivery: "terminal", targetLabel: target.label };
+  } catch (error) {
+    return fail(error instanceof Error ? error.message : String(error));
+  }
 }
 
 // src/worker.ts
@@ -8624,12 +8728,12 @@ function resolveDiskGraphDir(workspace, relativeGraphPath) {
     return workspace.resolvedFsPath ?? null;
   }
   const workspaceFs = resolveWorkspaceFsPath(workspace.path, workspace.hostId);
-  if (workspaceFs && fs5.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) {
+  if (workspaceFs && fs6.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) {
     return workspaceFs;
   }
   if (workspace.projectPath && workspace.projectPath !== workspace.path) {
     const projectFs = resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId);
-    if (projectFs && projectFs !== workspaceFs && fs5.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath))) {
+    if (projectFs && projectFs !== workspaceFs && fs6.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath))) {
       return projectFs;
     }
   }
@@ -8663,11 +8767,11 @@ async function loadDerivedIndex(workspace, relativeGraphPath) {
     };
   }
   try {
-    const rawGraphText = await fs5.promises.readFile(graphPath, "utf8");
-    const analysisPath = path5.join(path5.dirname(graphPath), ".graphify_analysis.json");
+    const rawGraphText = await fs6.promises.readFile(graphPath, "utf8");
+    const analysisPath = path7.join(path7.dirname(graphPath), ".graphify_analysis.json");
     let rawAnalysisText = null;
     try {
-      rawAnalysisText = await fs5.promises.readFile(analysisPath, "utf8");
+      rawAnalysisText = await fs6.promises.readFile(analysisPath, "utf8");
     } catch {
       rawAnalysisText = null;
     }
@@ -8773,7 +8877,7 @@ async function listWorkspaceInfos(orca) {
   return workspaces.map((workspace) => {
     const workspaceFs = workspace.idDerived ? workspace.resolvedFsPath ?? null : resolveWorkspaceFsPath(workspace.path, workspace.hostId);
     const projectFs = !workspace.idDerived && workspace.projectPath && workspace.projectPath !== workspace.path ? resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId) : null;
-    const listedHasGraph = workspaceFs != null && fs5.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath)) || projectFs != null && fs5.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath));
+    const listedHasGraph = workspaceFs != null && fs6.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath)) || projectFs != null && fs6.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath));
     const hasGraph = workspace.idDerived ? workspace.resolvedFsPath != null : listedHasGraph;
     return {
       id: workspace.id,
@@ -8824,6 +8928,15 @@ async function syncGraph(orca, input) {
       error: isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
     };
   }
+  const distro = wslDistroOf(target);
+  if (distro && target.resolvedFsPath) {
+    const relativeGraphPath2 = await readGraphPath(orca);
+    orca.log(`Running graphify ${mode} in WSL ${distro}:${target.path}`);
+    const fsGraphFile = resolveGraphFilePath(target.resolvedFsPath, relativeGraphPath2);
+    const result2 = await runGraphifyInWsl(distro, target.path, fsGraphFile, mode);
+    if (!result2.ok) return result2;
+    return { ...result2, summary: await reloadAfterSync(orca, target) };
+  }
   if (target.idDerived) {
     return {
       ok: false,
@@ -8849,6 +8962,9 @@ async function syncGraph(orca, input) {
   if (!result.ok) {
     return result;
   }
+  return { ...result, summary: await reloadAfterSync(orca, target) };
+}
+async function reloadAfterSync(orca, target) {
   cache.delete(target.id);
   const index = await ensureDiskIndex(orca, target);
   const summary = index.getSummary();
@@ -8856,7 +8972,47 @@ async function syncGraph(orca, input) {
     publish(orca, summary);
     await updateStatusBar(orca, summary);
   }
-  return { ...result, summary };
+  return summary;
+}
+var unmatchedHostIds = /* @__PURE__ */ new Set();
+async function orcaCliScope(orca, workspaceId) {
+  const { workspaces, focused } = await listedWorkspaces(orca);
+  const workspace = workspaceId ? workspaces.find((item) => item.id === workspaceId) : focused;
+  const distro = wslDistroOf(workspace);
+  if (!workspace) return null;
+  if (!distro) {
+    const hostId = workspace.hostId;
+    if (process.platform === "win32" && workspace.idDerived && hostId && !unmatchedHostIds.has(hostId)) {
+      unmatchedHostIds.add(hostId);
+      orca.log(`Workspace host id is not a known WSL runtime, Orca CLI fallback skipped: ${hostId}`);
+    }
+    return null;
+  }
+  const environment = await orcaWslEnvironment(distro).catch(() => null);
+  if (!environment) return null;
+  return { environment: ["--environment", environment], worktree: ["--worktree", `id:${workspace.id}`] };
+}
+async function listCliChatTargets(scope) {
+  const [agents, terminals] = await Promise.all([
+    orcaCliJson(["agent", "list", ...scope.worktree, ...scope.environment]).then((result) => result.agents ?? []).catch(() => []),
+    orcaCliJson(["terminal", "list", ...scope.worktree, ...scope.environment]).then((result) => result.terminals ?? []).catch(() => [])
+  ]);
+  const targets = [];
+  for (const agent of [...agents].sort((a, b) => Number(a.state === "done") - Number(b.state === "done"))) {
+    if (!agent.orcaSessionId) continue;
+    targets.push({
+      id: `${ORCA_CLI_TARGET}agent:${agent.orcaSessionId}`,
+      label: `${agent.agent || "agent"} (${agent.title || agent.state || "open"})`,
+      kind: "agent",
+      agent: agent.agent ?? null,
+      state: agent.state
+    });
+  }
+  for (const terminal of terminals) {
+    if (!terminal.handle || terminal.writable === false) continue;
+    targets.push({ id: `${ORCA_CLI_TARGET}terminal:${terminal.handle}`, label: terminal.title || terminal.handle, kind: "terminal" });
+  }
+  return targets;
 }
 async function openEditor(orca, input) {
   const sourceFile = input?.sourceFile ?? "";
@@ -8879,12 +9035,12 @@ async function openEditor(orca, input) {
 }
 function watchGraphFile(orca, workspaceId, graphDir, relativeGraphPath, skipExistsCheck = false) {
   const target = resolveGraphFilePath(graphDir, relativeGraphPath);
-  const dir = path5.dirname(target);
-  const fileName = path5.basename(target);
+  const dir = path7.dirname(target);
+  const fileName = path7.basename(target);
   if (watchedDirs.has(dir)) return;
-  if (!skipExistsCheck && !fs5.existsSync(dir)) return;
+  if (!skipExistsCheck && !fs6.existsSync(dir)) return;
   try {
-    const watcher = fs5.watch(dir, (_event, filename) => {
+    const watcher = fs6.watch(dir, (_event, filename) => {
       if (filename && filename !== fileName && filename !== ".graphify_analysis.json") return;
       scheduleReload(orca, workspaceId);
     });
@@ -8948,6 +9104,8 @@ async function resolveWorkspaceId(orca, workspaceId) {
   return focused?.id;
 }
 async function listChatTargets(orca, workspaceId) {
+  const scope = await orcaCliScope(orca, workspaceId);
+  if (scope) return listCliChatTargets(scope);
   const resolvedId = await resolveWorkspaceId(orca, workspaceId);
   let agents = [];
   try {
@@ -9002,6 +9160,11 @@ async function sendChat(orca, input) {
       error: request.targetId ? `Unknown target: ${request.targetId}` : "No chat target available"
     };
   }
+  if (target.id.startsWith(ORCA_CLI_TARGET)) {
+    const scope = await orcaCliScope(orca, request.workspaceId);
+    if (!scope) return { ok: false, delivery: "terminal", targetLabel: target.label, error: "WSL workspace is no longer reachable" };
+    return sendCliChat(scope, target, request.text, Boolean(request.enter));
+  }
   try {
     const res = await orca.host.call("terminal.sendText", {
       terminalId: target.id,
@@ -9022,6 +9185,20 @@ async function launchAgent(orca, input) {
   const agent = input?.agent ?? "";
   if (!LAUNCHABLE_AGENTS.has(agent)) {
     return { ok: false, error: `Unknown agent: ${agent || "missing"}` };
+  }
+  const scope = await orcaCliScope(orca, input?.workspaceId);
+  if (scope) {
+    try {
+      const args = ["agent", "launch", "--agent", agent, ...scope.worktree, `--prompt=${input?.prompt ?? ""}`];
+      const result = await orcaCliJson(
+        [...args, ...scope.environment],
+        6e4
+      );
+      orca.log(`Agent launched as ${result?.outcome?.kind ?? "unknown"}: ${result?.receipt?.detail ?? "no detail"}`);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
   const workspaceId = await resolveWorkspaceId(orca, input?.workspaceId);
   if (!workspaceId) {
@@ -9045,12 +9222,12 @@ function postNavigate(orca, input) {
   return { ok: true };
 }
 function startNavWatch(orca) {
-  const dir = path5.dirname(NAV_BRIDGE_FILE);
-  const base = path5.basename(NAV_BRIDGE_FILE);
+  const dir = path7.dirname(NAV_BRIDGE_FILE);
+  const base = path7.basename(NAV_BRIDGE_FILE);
   try {
     const current = readNavSignal();
     if (current && current.ts > lastNavTs) lastNavTs = current.ts;
-    const watcher = fs5.watch(dir, (_event, filename) => {
+    const watcher = fs6.watch(dir, (_event, filename) => {
       if (filename && filename !== base && !String(filename).endsWith(base)) return;
       forwardNavSignal(orca);
     });
