@@ -24,7 +24,7 @@ export default defineConfig([
     '**/.agent/**',
   ]),
   {
-    files: ['eslint.config.mjs', 'hosts/*/build.mjs', 'tests/**/*.{js,mjs,cjs}', 'e2e/**/*.{js,mjs,cjs}'],
+    files: ['eslint.config.mjs', 'hosts/*/build.mjs', 'scripts/**/*.mjs', 'tests/**/*.{js,mjs,cjs}', 'e2e/**/*.{js,mjs,cjs}'],
     extends: [js.configs.recommended],
     languageOptions: {
       ecmaVersion: 2022,
