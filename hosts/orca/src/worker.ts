@@ -30,11 +30,15 @@ import {
   resolveSafeWorkspaceFile,
   resolveWorkspaceFsPath,
   resolveWorkspaceIdFsPath,
+  ORCA_CLI_TARGET,
   orcaCliJson,
   orcaWslEnvironment,
+  sendCliChat,
+  wslDistroOf,
   runGraphifyInWsl,
   runGraphifySync,
   sanitizeNavPayload,
+  type OrcaCliScope,
   type WorkspaceIdFsProbe,
   type WslDistroEntry
 } from '@graphify-studio/core';
@@ -806,22 +810,7 @@ async function reloadAfterSync(orca: OrcaWorkerApi, target: ListedWorkspace): Pr
   return summary;
 }
 
-const WSL_HOST_PREFIX = 'runtime:wsl%3A';
-const ORCA_CLI_TARGET = 'orca-cli:';
-
-/** Distro of a WSL workspace the plugin host API can't reach (found through its id). */
-function wslDistroOf(workspace: ListedWorkspace | null | undefined): string | null {
-  if (!workspace?.idDerived || process.platform !== 'win32') return null;
-  if (!workspace.hostId?.startsWith(WSL_HOST_PREFIX)) return null;
-  return decodeURIComponent(workspace.hostId.slice(WSL_HOST_PREFIX.length));
-}
-
-interface OrcaCliScope {
-  /** `--environment <name>` for the WSL runtime. */
-  environment: string[];
-  /** `--worktree id:<workspace id>`. */
-  worktree: string[];
-}
+const unmatchedHostIds = new Set<string>();
 
 /**
  * Terminals and agents of a WSL workspace are invisible to the plugin host API
@@ -831,7 +820,16 @@ async function orcaCliScope(orca: OrcaWorkerApi, workspaceId?: string): Promise<
   const { workspaces, focused } = await listedWorkspaces(orca);
   const workspace = workspaceId ? workspaces.find((item) => item.id === workspaceId) : focused;
   const distro = wslDistroOf(workspace);
-  if (!workspace || !distro) return null;
+  if (!workspace) return null;
+  if (!distro) {
+    // Logs once per host id, so a change in Orca's WSL host id format doesn't fail silently.
+    const hostId = workspace.hostId;
+    if (process.platform === 'win32' && workspace.idDerived && hostId && !unmatchedHostIds.has(hostId)) {
+      unmatchedHostIds.add(hostId);
+      orca.log(`Workspace host id is not a known WSL runtime, Orca CLI fallback skipped: ${hostId}`);
+    }
+    return null;
+  }
   const environment = await orcaWslEnvironment(distro).catch(() => null);
   if (!environment) return null;
   return { environment: ['--environment', environment], worktree: ['--worktree', `id:${workspace.id}`] };
@@ -876,24 +874,6 @@ async function listCliChatTargets(scope: OrcaCliScope): Promise<ChatTarget[]> {
     targets.push({ id: `${ORCA_CLI_TARGET}terminal:${terminal.handle}`, label: terminal.title || terminal.handle, kind: 'terminal' });
   }
   return targets;
-}
-
-/** Sends through Orca's CLI. Chat agents can only take a submitted message, not a draft. */
-async function sendCliChat(scope: OrcaCliScope, target: ChatTarget, text: string, enter: boolean): Promise<ChatSendResult> {
-  const ref = target.id.slice(ORCA_CLI_TARGET.length);
-  const fail = (error: string): ChatSendResult => ({ ok: false, delivery: 'terminal', targetLabel: target.label, error });
-  try {
-    if (ref.startsWith('agent:')) {
-      if (!enter) return fail('This agent runs in WSL and only takes sent messages. Use Send Now or Copy Context.');
-      await orcaCliJson(['agent', 'send', ref.slice('agent:'.length), text, ...scope.environment]);
-    } else {
-      const args = ['terminal', 'send', '--terminal', ref.slice('terminal:'.length), '--text', text];
-      await orcaCliJson([...args, ...(enter ? ['--enter'] : []), ...scope.environment]);
-    }
-    return { ok: true, delivery: 'terminal', targetLabel: target.label };
-  } catch (error) {
-    return fail(error instanceof Error ? error.message : String(error));
-  }
 }
 
 async function openEditor(orca: OrcaWorkerApi, input: EditorOpenRequest | undefined): Promise<EditorOpenResult> {
@@ -1106,7 +1086,7 @@ async function launchAgent(
   const scope = await orcaCliScope(orca, input?.workspaceId);
   if (scope) {
     try {
-      const args = ['agent', 'launch', '--agent', agent, ...scope.worktree, '--prompt', input?.prompt ?? ''];
+      const args = ['agent', 'launch', '--agent', agent, ...scope.worktree, `--prompt=${input?.prompt ?? ''}`];
       const result = await orcaCliJson<{ outcome?: { kind?: string }; receipt?: { detail?: string } }>(
         [...args, ...scope.environment],
         60_000
