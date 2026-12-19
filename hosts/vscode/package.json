@@ -2,7 +2,7 @@
   "name": "graphify-studio",
   "displayName": "Graphify Studio",
   "description": "Interactive multi-lens visualizer for Graphify code knowledge graphs (WebGL community map, call-flow/blast-radius DAG, and risk radar).",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "local",
   "license": "MIT",
   "engines": {
