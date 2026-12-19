@@ -4,7 +4,8 @@ import type {
   GraphifyRpcMap,
   GraphifyRpcMethod,
   GraphNavigatePayload,
-  HostBridge
+  HostBridge,
+  SaveExportResult
 } from '@graphify-studio/protocol';
 
 export interface OrcaPluginApi {
@@ -27,11 +28,10 @@ export interface OrcaDocumentApi {
 
 export interface OrcaFilesApi {
   saveAs(options: {
-    suggestedName: string;
+    suggestedName?: string;
     mimeType?: string;
-    content: string;
-    encoding?: 'utf8' | 'base64';
-  }): Promise<{ saved?: boolean } | boolean | void>;
+    data: string | ArrayBuffer | ArrayBufferView;
+  }): Promise<{ status: 'saved' | 'cancelled' }>;
 }
 
 export interface OrcaGlobal {
@@ -86,6 +86,19 @@ function stripUndefined<T>(value: T): T {
 }
 
 const DOCUMENT_HANDSHAKE_MS = 2_000;
+const EXPORT_NOT_AVAILABLE = 'Export is not available here';
+
+function exportBytes(payload: ExportPayload): string | Uint8Array {
+  if (payload.encoding !== 'base64') return payload.content;
+  const binary = atob(payload.content);
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+
+function exportFailure(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  const text = String(err);
+  return text && text !== 'undefined' ? text : 'Export failed';
+}
 
 function releaseDocumentSubscription(
   subscription: (() => void) | { dispose?: () => void } | void
@@ -260,21 +273,23 @@ export function createOrcaBridge(
         for (const fn of cleanups) fn();
       };
     },
-    async saveExport(payload: ExportPayload): Promise<{ saved: boolean }> {
-      if (!orca.files?.saveAs) {
-        return { saved: false };
+    async saveExport(payload: ExportPayload): Promise<SaveExportResult> {
+      const saveAs = orca.files?.saveAs;
+      if (typeof saveAs !== 'function') {
+        return { saved: false, error: EXPORT_NOT_AVAILABLE };
       }
-      const res = await orca.files.saveAs({
-        suggestedName: payload.filename,
-        mimeType: payload.mimeType,
-        content: payload.content,
-        encoding: payload.encoding
-      });
-      if (typeof res === 'boolean') return { saved: res };
-      if (res && typeof res === 'object' && 'saved' in res) {
-        return { saved: Boolean(res.saved) };
+      try {
+        const res = await saveAs({
+          suggestedName: payload.filename,
+          mimeType: payload.mimeType,
+          data: exportBytes(payload)
+        });
+        if (res.status === 'cancelled') return { saved: false, cancelled: true };
+        if (res.status === 'saved') return { saved: true };
+        return { saved: false, error: 'Export failed' };
+      } catch (err) {
+        return { saved: false, error: exportFailure(err) };
       }
-      return { saved: true };
     },
     getInitialDocument(): Promise<string | null> {
       return readDocumentOnce();

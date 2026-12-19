@@ -354,7 +354,8 @@ describe('rpcHandler', () => {
       { filename: 'skip.json', mimeType: 'application/json', content: '{}', encoding: 'utf8' },
       { manager }
     );
-    expect(cancelled).toEqual({ saved: false });
+    // Issue #8: a cancelled dialog is reported as cancelled so the UI stays silent.
+    expect(cancelled).toEqual({ saved: false, cancelled: true });
   });
 });
 

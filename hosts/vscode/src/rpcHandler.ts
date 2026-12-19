@@ -10,6 +10,7 @@ import type {
   EditorOpenRequest,
   EditorOpenResult,
   ExportPayload,
+  SaveExportResult,
   GraphNavigatePayload,
   GraphSyncMode,
   GraphSyncResult,
@@ -166,7 +167,7 @@ export async function handleGraphifyRpc(
 export async function handleSaveExport(
   payload: ExportPayload | undefined,
   _context?: RpcContext
-): Promise<{ saved: boolean }> {
+): Promise<SaveExportResult> {
   if (!payload || typeof payload.content !== 'string' || typeof payload.filename !== 'string') {
     return { saved: false };
   }
@@ -175,7 +176,7 @@ export async function handleSaveExport(
     saveLabel: 'Export',
     filters: filtersFor(payload)
   });
-  if (!uri) return { saved: false };
+  if (!uri) return { saved: false, cancelled: true };
   const bytes =
     payload.encoding === 'base64'
       ? Buffer.from(payload.content, 'base64')

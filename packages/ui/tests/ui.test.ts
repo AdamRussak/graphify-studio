@@ -209,7 +209,7 @@ describe('detectHostBridge & host bridge adapters', () => {
 
   it('detects Orca host, triggers editor document handshake, and maps theme events', async () => {
     const docGet = vi.fn().mockResolvedValue('{"nodes":[],"links":[]}');
-    const saveAs = vi.fn().mockResolvedValue({ saved: true });
+    const saveAs = vi.fn().mockResolvedValue({ status: 'saved' });
     let themeCb: ((payload: unknown) => void) | undefined;
     let pluginNavCb: ((payload: unknown) => void) | undefined;
 
@@ -259,12 +259,17 @@ describe('detectHostBridge & host bridge adapters', () => {
       encoding: 'base64'
     });
     expect(exportRes.saved).toBe(true);
-    expect(saveAs).toHaveBeenCalledWith({
-      suggestedName: 'map.png',
-      mimeType: 'image/png',
-      content: 'AQID',
-      encoding: 'base64'
-    });
+    // Issue #8: Orca's saveAs takes `data`; a base64 payload is decoded to bytes.
+    const saveOptions = saveAs.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(saveOptions.suggestedName).toBe('map.png');
+    expect(saveOptions.mimeType).toBe('image/png');
+    expect('content' in saveOptions).toBe(false);
+    expect('encoding' in saveOptions).toBe(false);
+    const data = saveOptions.data as ArrayBuffer | Uint8Array;
+    const bytes = ArrayBuffer.isView(data)
+      ? Array.from(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
+      : Array.from(new Uint8Array(data));
+    expect(bytes).toEqual([1, 2, 3]);
 
     const reqSpy = window.orca.plugin.request as ReturnType<typeof vi.fn>;
     await bridge.request('graph.subgraph', {

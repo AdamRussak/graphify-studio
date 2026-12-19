@@ -501,6 +501,13 @@ export interface ExportPayload {
   encoding: 'utf8' | 'base64';
 }
 
+/** Result of HostBridge.saveExport. Cancel is not an error. */
+export interface SaveExportResult {
+  saved: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
+
 export interface HostCapabilities {
   lineJump: boolean;
   cursorSync: boolean;
@@ -519,6 +526,6 @@ export interface HostBridge {
     input: GraphifyRpcMap[K]['input']
   ): Promise<GraphifyRpcMap[K]['output']>;
   onEvent(handler: (event: GraphifyHostEvent) => void): () => void;
-  saveExport(payload: ExportPayload): Promise<{ saved: boolean }>;
+  saveExport(payload: ExportPayload): Promise<SaveExportResult>;
   getInitialDocument?(): Promise<string | null>;
 }
