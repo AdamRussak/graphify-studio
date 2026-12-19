@@ -1,0 +1,174 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e-wsl-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      - name: Setup WSL1 Ubuntu
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: '1'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build protocol and core
+        run: npm run build:protocol && npm run build:core
+
+      - name: Create WSL fixture repo and start distro
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:WSL_UTF8 = '1'
+
+          $distros = @(wsl.exe -l -q | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+          $distro = $distros | Where-Object { $_ -eq 'Ubuntu-24.04' } | Select-Object -First 1
+          if (-not $distro) {
+            $distro = $distros | Where-Object { $_ -match 'Ubuntu' } | Select-Object -First 1
+          }
+          if (-not $distro) {
+            throw "No Ubuntu WSL distro found. Installed: $($distros -join ', ')"
+          }
+
+          # Ensure only the target distro contains the fixture graph (hostId-null case).
+          foreach ($other in $distros) {
+            if ($other -ne $distro) {
+              wsl.exe -d $other -- rm -f /home/runner/repo/graphify-out/graph.json 2>$null
+            }
+          }
+
+          wsl.exe -d $distro -- mkdir -p /home/runner/repo/graphify-out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          '{"nodes":[{"id":"a","label":"a","community":"0","file_type":"code"}],"links":[]}' | wsl.exe -d $distro -- tee /home/runner/repo/graphify-out/graph.json | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Start and verify the Windows UNC share is reachable before Vitest's 2s resolver timeout.
+          $uncPath = "\\wsl.localhost\$distro\home\runner\repo\graphify-out\graph.json"
+          if (-not (Test-Path -LiteralPath $uncPath)) {
+            throw "Expected WSL UNC fixture not reachable: $uncPath"
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "GRAPHIFY_E2E_WSL_DISTRO=$distro"
+
+      - name: Run S11 real WSL tests (must not skip)
+        shell: bash
+        env:
+          REPORT_PATH: ${{ runner.temp }}/wsl-real-vitest.json
+        run: |
+          set -euo pipefail
+          # Keep the distro alive across the 15s WSL idle timeout while Vitest runs.
+          MSYS_NO_PATHCONV=1 wsl.exe -d "$GRAPHIFY_E2E_WSL_DISTRO" -- sleep 300 >/dev/null 2>&1 &
+          WSL_HOLD_PID=$!
+          trap 'kill "$WSL_HOLD_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 20); do
+            if MSYS_NO_PATHCONV=1 wsl.exe -d "$GRAPHIFY_E2E_WSL_DISTRO" -- true; then
+              break
+            fi
+            sleep 0.5
+          done
+          MSYS_NO_PATHCONV=1 wsl.exe -d "$GRAPHIFY_E2E_WSL_DISTRO" -- true
+
+          npx --workspace=@graphify-studio/core vitest run tests/wsl-real.test.ts \
+            --reporter=verbose \
+            --reporter=json \
+            --outputFile="$REPORT_PATH"
+          node -e '
+            const fs = require("node:fs");
+            const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            console.log({
+              success: report.success,
+              numTotalTests: report.numTotalTests,
+              numPassedTests: report.numPassedTests,
+              numPendingTests: report.numPendingTests,
+              numFailedTests: report.numFailedTests,
+            });
+            if (!report.success || report.numTotalTests < 2 || report.numPassedTests < 2 || report.numPendingTests > 0 || report.numFailedTests > 0) {
+              console.error("S11 real WSL tests skipped or failed");
+              process.exit(1);
+            }
+          ' "$REPORT_PATH"
+
+  orca-latest-canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    concurrency:
+      group: nightly-canary
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      - name: Setup Orca (latest)
+        uses: ./.github/actions/setup-orca
+        with:
+          version: latest
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all packages
+        run: npm run build
+
+      - name: Run Orca plugin tests
+        timeout-minutes: 5
+        run: npm run test:orca
+
+      - name: Open or update canary failure issue
+        if: failure() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          TITLE="ci-canary: Orca latest failing"
+          BODY="$(printf 'Nightly canary against Orca latest failed.\n\n- Run: %s\n- Run ID: %s\n- Ref: %s\n- Event: %s\n' \
+            "$RUN_URL" "$RUN_ID" "$REF_NAME" "$EVENT_NAME")"
+
+          EXISTING_NUMBER="$(gh issue list \
+            --repo "$GH_REPO" \
+            --state open \
+            --author 'github-actions[bot]' \
+            --limit 100 \
+            --json number,title \
+            | jq -r --arg title "$TITLE" '[.[] | select(.title == $title) | .number] | min // empty')"
+
+          if [[ -n "$EXISTING_NUMBER" ]]; then
+            gh issue comment "$EXISTING_NUMBER" --repo "$GH_REPO" --body "$BODY"
+          else
+            gh issue create --repo "$GH_REPO" --title "$TITLE" --body "$BODY"
+          fi

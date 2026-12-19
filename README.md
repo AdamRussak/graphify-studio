@@ -1,5 +1,7 @@
 # Graphify Studio
 
+[![CI](https://github.com/AdamRussak/graphify-studio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AdamRussak/graphify-studio/actions/workflows/ci.yml?query=branch%3Amain)
+
 Turn your Graphify code graph into AI-ready context: pick a symbol, path or cycle and copy the prompt, draft it into an agent's chat, or start a new agent with it. Also includes a WebGL community map, call-flow/blast-radius DAG and risk radar.
 
 ![Pick a symbol and send its callers, callees and file:line references to an Orca agent as a ready-made prompt.](assets/cover.png)
@@ -210,14 +212,32 @@ code --uninstall-extension local.graphify-studio
 
 ## Development
 
-### Build and test
+### Build
 
 ```bash
+orca plugin types .   # only needed for typecheck; run it before npm install
 npm install
 npm run build
-npm run typecheck
-npm test
 ```
+
+### Testing
+
+After a build, these commands cover the main checks. They are a subset of what CI runs. You need the `orca` CLI:
+
+```bash
+npm run typecheck
+npm run lint -- --max-warnings 0
+npm test
+npm run check:dist
+```
+
+The end-to-end tests against a real Orca host are a local gate and do not run in CI: headless Orca on Linux fails with `Plugin service is not available on this runtime`, and GitHub's macOS runners have no Docker. Run them on macOS, with the desktop Orca app and Docker, before merging changes to the `hosts/orca` worker or `e2e/orca-host`:
+
+```bash
+npm run test:e2e:host
+```
+
+See [docs/testing.md](docs/testing.md) for the full list of checks, what each layer covers, the scenario matrix, known limitations and how to bump the Orca version.
 
 ### Standalone browser preview
 

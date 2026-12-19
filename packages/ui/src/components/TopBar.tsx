@@ -133,6 +133,11 @@ export function TopBar({
   };
 
   const isStale = Boolean(summary?.loaded && summary.freshness.isStale);
+  const activeIsListed = workspaces.some((ws) => ws.id === activeWorkspaceId);
+  const unlistedActive =
+    summary && activeWorkspaceId && !activeIsListed
+      ? { value: activeWorkspaceId, label: summary.workspaceName }
+      : null;
 
   return (
     <header className={`gs-topbar${isCompact ? ' gs-topbar--compact' : ''}`}>
@@ -155,6 +160,9 @@ export function TopBar({
                 {ws.hasGraph ? '' : ' (no graph)'}
               </option>
             ))}
+            {unlistedActive && (
+              <option value={unlistedActive.value}>{unlistedActive.label}</option>
+            )}
           </select>
         )}
       </div>

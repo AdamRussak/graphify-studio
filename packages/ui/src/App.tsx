@@ -161,7 +161,7 @@ export function App({ bridge: providedBridge }: AppProps) {
         ]);
         if (cancelled) return;
         setWorkspaces(wsList);
-        const preferredWs = selectInitialWorkspaceId(wsList);
+        const preferredWs = bridge.surface === 'editor' ? selectInitialWorkspaceId(wsList) : undefined;
         await loadWorkspaceGraph(preferredWs, rawDocText);
       } catch (err) {
         if (!cancelled) {
@@ -243,6 +243,7 @@ export function App({ bridge: providedBridge }: AppProps) {
 
         if (nav.workspaceId && nav.workspaceId !== activeWorkspaceIdRef.current) {
           setPinnedNodes([]);
+          if (nav.targetNodeId === undefined) setDagTargetNodeId(null);
           if (!nav.nodeId) {
             setSelectedNodeId(null);
             setNodeDetail(null);
