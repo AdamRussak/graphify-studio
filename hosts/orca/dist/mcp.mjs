@@ -2012,7 +2012,7 @@ import path7 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // plugin-version:plugin-version
-var PLUGIN_VERSION = "0.1.5";
+var PLUGIN_VERSION = "0.1.7";
 
 // ../../packages/core/dist/loader.js
 import { execFileSync } from "node:child_process";
