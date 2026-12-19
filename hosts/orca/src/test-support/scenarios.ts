@@ -77,7 +77,7 @@ function setWslProbe(probe: WslProbe | null): void {
   (fn as (probe: WslProbe | null) => void)(probe);
 }
 
-export type ScenarioId = 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7m' | 'S9' | 'S10';
+export type ScenarioId = 'S1' | 'S2' | 'S3' | 'S4' | 'S5' | 'S6' | 'S7m' | 'S9' | 'S10' | 'S12';
 
 /** Distro name to the graph at DERIVED_PATH inside it; null makes the directory without a graph. */
 type Distros = Record<string, object | null>;
@@ -127,10 +127,11 @@ const DEFAULTS: Record<ScenarioId, ScenarioOptions> = {
   },
   S7m: { focusedId: LOCAL_ID, localGraph: SAMPLE_GRAPH, workspaces: localRow, probe: null },
   S9: { probe: { readdir: () => new Promise(() => {}), timeoutMs: 50 } },
-  S10: { distros: { debian: SAMPLE_GRAPH } }
+  S10: { distros: { debian: SAMPLE_GRAPH } },
+  S12: { distros: { debian: SAMPLE_GRAPH } }
 };
 
-function writeGraph(dir: string, graph: object | null | undefined): void {
+export function writeGraph(dir: string, graph: object | null | undefined): void {
   fs.mkdirSync(dir, { recursive: true });
   if (!graph) return;
   fs.mkdirSync(path.join(dir, 'graphify-out'), { recursive: true });
@@ -246,3 +247,70 @@ export function buildScenario(id: ScenarioId, opts: ScenarioOptions = {}) {
 }
 
 export type Scenario = ReturnType<typeof buildScenario>;
+
+/** Answers like `orca … --json` for one WSL workspace with a terminal agent, a chat and a shell. */
+const FAKE_ORCA_RESULTS = {
+  'host list': { hosts: [{ kind: 'environment', id: 'wsl:debian', name: 'Debian (WSL)' }] },
+  'agent list': {
+    agents: [
+      { kind: 'terminal', orcaSessionId: 'session_tui', agent: 'codex', state: 'waiting', paneKey: 'tab:agent' },
+      { kind: 'chat', orcaSessionId: 'session_chat', agent: 'claude', state: 'waiting', paneKey: 'chat:1' }
+    ]
+  },
+  'terminal list': {
+    terminals: [
+      { handle: 'term_agent', title: 'codex', writable: true, tabId: 'tab', leafId: 'agent' },
+      { handle: 'term_shell', title: 'zsh', writable: true, tabId: 'tab', leafId: 'shell' }
+    ]
+  }
+};
+
+/**
+ * Puts fake `wsl.exe` and `orca.exe` first on PATH and reports win32, so the worker's real process
+ * code runs on a POSIX host. The fake wsl.exe "runs graphify" by writing SAMPLE_GRAPH.
+ */
+export function installFakeWindowsCli(scenario: Scenario) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'graphify-orca-cli-'));
+  const log = path.join(bin, 'calls.jsonl');
+  const install = (name: string, body: string) =>
+    fs.writeFileSync(
+      path.join(bin, name),
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const path = require('node:path');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify([${JSON.stringify(name)}, ...args]) + '\\n');
+${body}
+`,
+      { mode: 0o755 }
+    );
+  install(
+    'wsl.exe',
+    `const dir = path.join(${JSON.stringify(scenario.distroRoot)}, args[1], args[3], 'graphify-out');
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, 'graph.json'), ${JSON.stringify(JSON.stringify(SAMPLE_GRAPH))});`
+  );
+  install(
+    'orca.exe',
+    `const results = ${JSON.stringify(FAKE_ORCA_RESULTS)};
+console.log(JSON.stringify({ ok: true, result: results[args.slice(0, 2).join(' ')] ?? {} }));`
+  );
+
+  const platform = process.platform;
+  const previousPath = process.env.PATH;
+  process.env.PATH = `${bin}${path.delimiter}${previousPath ?? ''}`;
+  Object.defineProperty(process, 'platform', { value: 'win32' });
+  return {
+    /** Arguments of every call to `name`, in order. */
+    calls: (name: 'wsl.exe' | 'orca.exe'): string[][] =>
+      (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [])
+        .map((line) => JSON.parse(line) as string[])
+        .filter(([program]) => program === name)
+        .map(([, ...args]) => args),
+    restore: () => {
+      Object.defineProperty(process, 'platform', { value: platform });
+      process.env.PATH = previousPath;
+      fs.rmSync(bin, { recursive: true, force: true });
+    }
+  };
+}

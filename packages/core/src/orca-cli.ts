@@ -75,6 +75,69 @@ export function wslDistroOf(
   }
 }
 
+/** Row of `orca agent list`. */
+export interface CliAgent {
+  orcaSessionId?: string;
+  /** `chat` or `terminal`. */
+  kind?: string;
+  agent?: string | null;
+  state?: string;
+  title?: string | null;
+  /** `<tabId>:<leafId>` of the pane a terminal agent runs in. */
+  paneKey?: string;
+}
+
+/** Row of `orca terminal list`. */
+export interface CliTerminal {
+  handle?: string;
+  title?: string | null;
+  writable?: boolean;
+  tabId?: string;
+  leafId?: string;
+}
+
+/**
+ * Chat targets of a WSL workspace, agents first. `orca agent send` refuses terminal agents, so
+ * those are addressed through the terminal they run in, and left out when it is not writable.
+ */
+export function cliChatTargets(agents: CliAgent[], terminals: CliTerminal[]): ChatTarget[] {
+  const writable = terminals.filter((terminal) => terminal.handle && terminal.writable !== false);
+  const handleByPane = new Map<string, string>();
+  for (const terminal of writable) {
+    if (terminal.handle && terminal.tabId && terminal.leafId) {
+      handleByPane.set(`${terminal.tabId}:${terminal.leafId}`, terminal.handle);
+    }
+  }
+
+  const targets: ChatTarget[] = [];
+  const agentHandles = new Set<string>();
+  for (const agent of [...agents].sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'))) {
+    const handle = agent.kind !== 'chat' && agent.paneKey ? handleByPane.get(agent.paneKey) : undefined;
+    let ref: string;
+    if (handle) {
+      if (agentHandles.has(handle)) continue;
+      agentHandles.add(handle);
+      ref = `terminal:${handle}`;
+    } else if (agent.kind !== 'terminal' && agent.orcaSessionId) {
+      ref = `agent:${agent.orcaSessionId}`;
+    } else {
+      continue;
+    }
+    targets.push({
+      id: `${ORCA_CLI_TARGET}${ref}`,
+      label: `${agent.agent || 'agent'} (${agent.title || agent.state || 'open'})`,
+      kind: 'agent',
+      agent: agent.agent ?? null,
+      state: agent.state
+    });
+  }
+  for (const { handle, title } of writable) {
+    if (!handle || agentHandles.has(handle)) continue;
+    targets.push({ id: `${ORCA_CLI_TARGET}terminal:${handle}`, label: title || handle, kind: 'terminal' });
+  }
+  return targets;
+}
+
 export interface OrcaCliScope {
   /** `--environment <name>` for the WSL runtime. */
   environment: string[];

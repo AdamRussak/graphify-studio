@@ -12,7 +12,8 @@ vi.mock('../src/exec.js', async (importOriginal) => ({
   ...exec
 }));
 
-const { orcaCliJson, sendCliChat, wslDistroOf } = await import('../src/orca-cli.js');
+const { cliChatTargets, orcaCliJson, sendCliChat, wslDistroOf } = await import('../src/orca-cli.js');
+const { decodeOutput } = await import('../src/exec.js');
 const { runGraphifyInWsl } = await import('../src/runner.js');
 
 const realPlatform = process.platform;
@@ -60,6 +61,41 @@ describe('orcaCliJson', () => {
   it('throws stderr when the output is not JSON', async () => {
     exec.execFileText.mockResolvedValue(reply('not json', 'boom\n', new Error('exit 1')));
     await expect(orcaCliJson(['agent', 'list'])).rejects.toThrow('boom');
+  });
+});
+
+describe('cliChatTargets', () => {
+  const pane = { tabId: 'tab', leafId: 'leaf' };
+
+  it('addresses a terminal agent through its terminal, and lists that terminal once', () => {
+    const targets = cliChatTargets(
+      [
+        { kind: 'terminal', orcaSessionId: 's1', agent: 'codex', state: 'waiting', paneKey: 'tab:leaf' },
+        { kind: 'chat', orcaSessionId: 's2', agent: 'claude', state: 'done', paneKey: 'chat:1' }
+      ],
+      [
+        { handle: 'term_1', title: 'codex', writable: true, ...pane },
+        { handle: 'term_2', title: 'zsh', writable: true, tabId: 'tab', leafId: 'other' }
+      ]
+    );
+    expect(targets.map(({ id, kind }) => [id, kind])).toEqual([
+      ['orca-cli:terminal:term_1', 'agent'],
+      ['orca-cli:agent:s2', 'agent'],
+      ['orca-cli:terminal:term_2', 'terminal']
+    ]);
+  });
+
+  it('leaves out a terminal agent whose terminal is missing or not writable', () => {
+    const agent = { kind: 'terminal', orcaSessionId: 's1', paneKey: 'tab:leaf' };
+    expect(cliChatTargets([agent], [])).toEqual([]);
+    expect(cliChatTargets([agent], [{ handle: 'term_1', writable: false, ...pane }])).toEqual([]);
+  });
+});
+
+describe('decodeOutput', () => {
+  it('reads wsl.exe output as UTF-16LE and as UTF-8 (WSL_UTF8=1)', () => {
+    expect(decodeOutput(Buffer.from('Debian\r\n', 'utf16le'))).toBe('Debian\r\n');
+    expect(decodeOutput(Buffer.from('Debian\r\n', 'utf8'))).toBe('Debian\r\n');
   });
 });
 

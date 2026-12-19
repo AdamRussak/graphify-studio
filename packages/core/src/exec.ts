@@ -13,8 +13,6 @@ export interface ExecOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   maxBuffer?: number;
-  /** Decode output as UTF-16LE (what `wsl.exe --list` prints). */
-  utf16?: boolean;
 }
 
 /** Runs a program without a shell. Never rejects: failures come back in `error`. */
@@ -32,15 +30,19 @@ export function execFileText(file: string, args: string[], options: ExecOptions)
         encoding: 'buffer'
       },
       (error, stdout, stderr) =>
-        resolve({ stdout: decode(stdout, options.utf16), stderr: decode(stderr, options.utf16), error })
+        resolve({ stdout: decodeOutput(stdout), stderr: decodeOutput(stderr), error })
     );
   });
 }
 
-function decode(output: Buffer | string | undefined, utf16?: boolean): string {
+/**
+ * wsl.exe prints its own text (lists, errors) as UTF-16LE, or as UTF-8 when WSL_UTF8=1 is set.
+ * NUL bytes tell them apart: plain UTF-8 text has none.
+ */
+export function decodeOutput(output: Buffer | string | undefined): string {
   if (!output) return '';
   if (typeof output === 'string') return output;
-  return utf16 ? output.toString('utf16le').replace(/\0/g, '') : output.toString('utf8');
+  return output.includes(0) ? output.toString('utf16le').replace(/\0/g, '') : output.toString('utf8');
 }
 
 /**

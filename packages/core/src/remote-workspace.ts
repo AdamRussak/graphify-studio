@@ -115,7 +115,7 @@ export interface WslDistroListerOptions {
   readdir?: (root: string) => Promise<WslShareEntry[]>;
   /** Bound for both shares together. Defaults to 2000. */
   timeoutMs?: number;
-  /** How long a listing, including a timed-out empty one, is reused. */
+  /** How long a finished listing is reused. A timeout is not cached. */
   ttlMs?: number;
   /** Used when neither share can be listed. Defaults to `wsl.exe --list --quiet`. */
   listFallback?: () => Promise<WslDistroEntry[]>;
@@ -125,6 +125,8 @@ export interface ResolvedWorkspaceIdFs {
   workspacePath: string;
   fsPath: string;
   distro: string;
+  /** False when only the folder was found, so a first scan can still create the graph. */
+  hasGraph: boolean;
 }
 
 /**
@@ -148,7 +150,8 @@ export function parseWorkspaceIdPath(workspaceId: string): string | null {
  * shares. Its path uses the same root builder as a listed distro, with
  * `\\wsl.localhost\` as the share root (a plain distro name means that
  * share). With no hostId, the path is accepted only when exactly one distro
- * has `relativeGraphPath`. SSH, local, and any other hostId return null.
+ * has `relativeGraphPath` or, when none has it, exactly one has the folder.
+ * SSH, local, and any other hostId return null.
  * Off win32 this always returns null.
  *
  * `timeoutMs` bounds the whole call, including the listing and every graph
@@ -196,13 +199,10 @@ async function resolveWorkspaceIdFsPathInner(
       acceptDistro(entry.distro, entry.root, workspacePath, relativeGraphPath, distroRoot, exists)
     )
   );
-  let match: ResolvedWorkspaceIdFs | null = null;
-  for (const candidate of checks) {
-    if (!candidate) continue;
-    if (match) return null;
-    match = candidate;
-  }
-  return match;
+  const found = checks.filter((candidate) => candidate !== null);
+  const withGraph = found.filter((candidate) => candidate.hasGraph);
+  const candidates = withGraph.length > 0 ? withGraph : found;
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 /**
@@ -297,8 +297,9 @@ async function acceptDistro(
   if (!isSafeDistroName(distro)) return null;
   const fsPath = workspaceDirectory(distro, shareRoot, workspacePath, distroRoot);
   const graphPath = graphFilePath(fsPath, relativeGraphPath, distroRoot != null);
-  if (!(await callExists(exists, graphPath))) return null;
-  return { workspacePath, fsPath, distro };
+  const hasGraph = await callExists(exists, graphPath);
+  if (!hasGraph && !(await callExists(exists, fsPath))) return null;
+  return { workspacePath, fsPath, distro, hasGraph };
 }
 
 function workspaceDirectory(
@@ -383,7 +384,7 @@ async function readShares(
 async function listDistrosWithWslExe(): Promise<WslDistroEntry[]> {
   const wslExe = resolveWslExe();
   if (!wslExe) return [];
-  const result = await execFileText(wslExe, ['--list', '--quiet'], { timeoutMs: WSL_EXE_LIST_TIMEOUT_MS, utf16: true });
+  const result = await execFileText(wslExe, ['--list', '--quiet'], { timeoutMs: WSL_EXE_LIST_TIMEOUT_MS });
   if (result.error) return [];
   return result.stdout
     .split(/\r?\n/)

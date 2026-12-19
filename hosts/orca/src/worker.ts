@@ -30,7 +30,8 @@ import {
   resolveSafeWorkspaceFile,
   resolveWorkspaceFsPath,
   resolveWorkspaceIdFsPath,
-  ORCA_CLI_TARGET,
+  cliChatTargets,
+  missingGraphError,
   orcaCliJson,
   orcaWslEnvironment,
   sendCliChat,
@@ -38,6 +39,8 @@ import {
   runGraphifyInWsl,
   runGraphifySync,
   sanitizeNavPayload,
+  type CliAgent,
+  type CliTerminal,
   type OrcaCliScope,
   type WorkspaceIdFsProbe,
   type WslDistroEntry
@@ -104,10 +107,12 @@ interface ListedWorkspace {
   path: string;
   hostId: string | null;
   branch: string | null;
-  /** Recovered from `<repoId>::<path>` while workspace.list was empty. Read-only. */
+  /** Recovered from a focused `<repoId>::<path>` id that workspace.list omits. */
   idDerived?: boolean;
   /** Directory the worker can read for an id-derived workspace. */
   resolvedFsPath?: string | null;
+  /** Whether an id-derived workspace already has its graph file. */
+  derivedHasGraph?: boolean;
 }
 
 interface WslProbeForTests {
@@ -364,22 +369,25 @@ async function listedWorkspaces(
       };
     });
 
-  if (!projectListed.failed && rows.length === 0 && context?.workspaceId) {
-    const derived = await deriveWorkspaceFromId(context, projectById, relativeGraphPath);
-    if (derived) {
-      return { workspaces: [derived], focused: derived, context, projectHostByRepoId };
-    }
-  }
-
   // A focused id that workspace.list omitted must not be replaced by another row.
   // With no focused id, the first listed workspace is still the fallback.
   const focused =
     mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ??
     (context?.workspaceId ? null : (mapped[0] ?? null));
+  if (!focused && !projectListed.failed && context?.workspaceId) {
+    const derived = await deriveWorkspaceFromId(context, projectById, relativeGraphPath);
+    if (derived) {
+      return { workspaces: [derived, ...mapped], focused: derived, context, projectHostByRepoId };
+    }
+  }
   if (focused) {
     mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
   }
   return { workspaces: mapped, focused, context: context ?? null, projectHostByRepoId };
+}
+
+function workerPlatform(): NodeJS.Platform {
+  return wslProbeForTests?.platform ?? process.platform;
 }
 
 function wslProbeOptions(): WorkspaceIdFsProbe {
@@ -397,12 +405,13 @@ function wslProbeOptions(): WorkspaceIdFsProbe {
 }
 
 /**
- * When workspace.list is empty, recover a WSL workspace from
- * `<repoId>::<posix path>`. The distro comes from the matching project.list
+ * When workspace.list omits the focused workspace, recover it from its
+ * `<repoId>::<posix path>` id. The distro comes from the matching project.list
  * row when its hostId is a WSL runtime; otherwise the core helper probes
- * distros and accepts the path only when exactly one has the graph file.
+ * distros and accepts the path only when exactly one has the graph file (or,
+ * before a first scan, the folder).
  * Non-WSL hostIds and every failure return null so the caller keeps the
- * unlisted-runtime message. The result is read-only.
+ * unlisted-runtime message.
  */
 async function deriveWorkspaceFromId(
   context: WorkspaceContextShape,
@@ -441,7 +450,8 @@ async function deriveWorkspaceFromId(
     hostId,
     branch: context.branch ?? null,
     idDerived: true,
-    resolvedFsPath: resolved.fsPath
+    resolvedFsPath: resolved.fsPath,
+    derivedHasGraph: resolved.hasGraph
   };
 }
 
@@ -522,8 +532,7 @@ function isRemoteUnlistedWorkspace(workspaceId: string, listing: WorkspaceListin
   const hostId = nonEmptyProjectHostId(workspaceId, listing);
   if (hostId && hostId !== 'local' && decodeHostId(hostId) !== 'local') return true;
   if (!hostId) {
-    const platform = wslProbeForTests?.platform ?? process.platform;
-    return platform === 'win32' && parseWorkspaceIdPath(workspaceId) !== null;
+    return workerPlatform() === 'win32' && parseWorkspaceIdPath(workspaceId) !== null;
   }
   return false;
 }
@@ -677,12 +686,15 @@ async function loadDerivedIndex(workspace: ListedWorkspace, relativeGraphPath: s
       relativeGraphPath
     };
   } catch (error) {
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
     return {
       index: new GraphIndex(null, null, {
         workspaceId: workspace.id,
         workspaceName: workspace.displayLabel,
         graphPath,
-        error: `Unable to read ${relativeGraphPath}: ${error instanceof Error ? error.message : String(error)}`
+        error: missing
+          ? missingGraphError(relativeGraphPath)
+          : `Unable to read ${relativeGraphPath}: ${error instanceof Error ? error.message : String(error)}`
       }),
       source: 'disk',
       workspacePath: workspace.path,
@@ -695,6 +707,11 @@ async function loadDerivedIndex(workspace: ListedWorkspace, relativeGraphPath: s
 async function ensureDiskIndex(orca: OrcaWorkerApi, workspace: ListedWorkspace): Promise<GraphIndex> {
   const relativeGraphPath = await readGraphPath(orca);
   if (workspace.idDerived) {
+    if (!workspace.derivedHasGraph) {
+      // Not cached, so a graph created outside the panel shows up on the next request.
+      cache.delete(workspace.id);
+      return (await loadDerivedIndex(workspace, relativeGraphPath)).index;
+    }
     const graphDir = workspace.resolvedFsPath ?? null;
     if (graphDir) {
       // fs.watch has no async setup. The exists check is skipped because the
@@ -803,7 +820,7 @@ async function listWorkspaceInfos(orca: OrcaWorkerApi): Promise<WorkspaceInfo[]>
     const listedHasGraph =
       (workspaceFs != null && fs.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath))) ||
       (projectFs != null && fs.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath)));
-    const hasGraph = workspace.idDerived ? workspace.resolvedFsPath != null : listedHasGraph;
+    const hasGraph = workspace.idDerived ? Boolean(workspace.derivedHasGraph) : listedHasGraph;
     return {
       id: workspace.id,
       name: workspace.displayLabel,
@@ -875,14 +892,14 @@ async function syncGraph(
   }
 
   // An id-derived WSL workspace: run graphify inside the distro, never against the UNC path.
-  const distro = wslDistroOf(target);
+  const distro = wslDistroOf(target, workerPlatform());
   if (distro && target.resolvedFsPath) {
     const relativeGraphPath = await readGraphPath(orca);
     orca.log(`Running graphify ${mode} in WSL ${distro}:${target.path}`);
     const fsGraphFile = resolveGraphFilePath(target.resolvedFsPath, relativeGraphPath);
     const result = await runGraphifyInWsl(distro, target.path, fsGraphFile, mode);
     if (!result.ok) return result;
-    return { ...result, summary: await reloadAfterSync(orca, target) };
+    return { ...result, summary: await reloadAfterSync(orca, { ...target, derivedHasGraph: true }) };
   }
 
   // Any other id-derived path is read-only. Never spawn graphify against it.
@@ -934,63 +951,42 @@ const unmatchedHostIds = new Set<string>();
  * (stablyai/orca#30852), but Orca's CLI reaches them with --environment.
  */
 async function orcaCliScope(orca: OrcaWorkerApi, workspaceId?: string): Promise<OrcaCliScope | null> {
-  const { workspaces, focused } = await listedWorkspaces(orca);
-  const workspace = workspaceId ? workspaces.find((item) => item.id === workspaceId) : focused;
-  const distro = wslDistroOf(workspace);
+  const requestedId = concreteWorkspaceId(workspaceId);
+  const listing = await listedWorkspaces(orca);
+  const workspace = requestedId ? findListedWorkspace(listing, requestedId) : listing.focused;
+  const distro = wslDistroOf(workspace, workerPlatform());
   if (!workspace) return null;
   if (!distro) {
     // Logs once per host id, so a change in Orca's WSL host id format doesn't fail silently.
     const hostId = workspace.hostId;
-    if (process.platform === 'win32' && workspace.idDerived && hostId && !unmatchedHostIds.has(hostId)) {
+    if (workspace.idDerived && hostId && !unmatchedHostIds.has(hostId)) {
       unmatchedHostIds.add(hostId);
       orca.log(`Workspace host id is not a known WSL runtime, Orca CLI fallback skipped: ${hostId}`);
     }
     return null;
   }
-  const environment = await orcaWslEnvironment(distro).catch(() => null);
-  if (!environment) return null;
+  const environment = await orcaWslEnvironment(distro).catch((error: unknown) => {
+    orca.log(`Orca CLI host list failed: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  });
+  if (!environment) {
+    orca.log(`No Orca environment found for WSL distro ${distro}, Orca CLI fallback skipped`);
+    return null;
+  }
   return { environment: ['--environment', environment], worktree: ['--worktree', `id:${workspace.id}`] };
 }
 
-interface CliAgent {
-  orcaSessionId?: string;
-  kind?: string;
-  agent?: string | null;
-  state?: string;
-  title?: string | null;
-}
-
-interface CliTerminal {
-  handle?: string;
-  title?: string | null;
-  writable?: boolean;
-}
-
-async function listCliChatTargets(scope: OrcaCliScope): Promise<ChatTarget[]> {
-  const [agents, terminals] = await Promise.all([
-    orcaCliJson<{ agents?: CliAgent[] }>(['agent', 'list', ...scope.worktree, ...scope.environment])
-      .then((result) => result.agents ?? [])
-      .catch(() => [] as CliAgent[]),
-    orcaCliJson<{ terminals?: CliTerminal[] }>(['terminal', 'list', ...scope.worktree, ...scope.environment])
-      .then((result) => result.terminals ?? [])
-      .catch(() => [] as CliTerminal[])
-  ]);
-  const targets: ChatTarget[] = [];
-  for (const agent of [...agents].sort((a, b) => Number(a.state === 'done') - Number(b.state === 'done'))) {
-    if (!agent.orcaSessionId) continue;
-    targets.push({
-      id: `${ORCA_CLI_TARGET}agent:${agent.orcaSessionId}`,
-      label: `${agent.agent || 'agent'} (${agent.title || agent.state || 'open'})`,
-      kind: 'agent',
-      agent: agent.agent ?? null,
-      state: agent.state
+async function listCliChatTargets(orca: OrcaWorkerApi, scope: OrcaCliScope): Promise<ChatTarget[]> {
+  const list = <T>(kind: 'agent' | 'terminal'): Promise<T | null> =>
+    orcaCliJson<T>([kind, 'list', ...scope.worktree, ...scope.environment]).catch((error: unknown) => {
+      orca.log(`Orca CLI ${kind} list failed: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
     });
-  }
-  for (const terminal of terminals) {
-    if (!terminal.handle || terminal.writable === false) continue;
-    targets.push({ id: `${ORCA_CLI_TARGET}terminal:${terminal.handle}`, label: terminal.title || terminal.handle, kind: 'terminal' });
-  }
-  return targets;
+  const [agents, terminals] = await Promise.all([
+    list<{ agents?: CliAgent[] }>('agent'),
+    list<{ terminals?: CliTerminal[] }>('terminal')
+  ]);
+  return cliChatTargets(agents?.agents ?? [], terminals?.terminals ?? []);
 }
 
 async function openEditor(orca: OrcaWorkerApi, input: EditorOpenRequest | undefined): Promise<EditorOpenResult> {
@@ -1128,7 +1124,10 @@ async function resolveWorkspaceId(orca: OrcaWorkerApi, workspaceId?: string): Pr
 
 async function listChatTargets(orca: OrcaWorkerApi, workspaceId?: string): Promise<ChatTarget[]> {
   const scope = await orcaCliScope(orca, workspaceId);
-  if (scope) return listCliChatTargets(scope);
+  return scope ? listCliChatTargets(orca, scope) : listHostChatTargets(orca, workspaceId);
+}
+
+async function listHostChatTargets(orca: OrcaWorkerApi, workspaceId?: string): Promise<ChatTarget[]> {
   const resolvedId = await resolveWorkspaceId(orca, workspaceId);
   let agents: Array<{
     terminalId: string | null;
@@ -1185,7 +1184,10 @@ async function listChatTargets(orca: OrcaWorkerApi, workspaceId?: string): Promi
 
 async function sendChat(orca: OrcaWorkerApi, input: ChatSendRequest | undefined): Promise<ChatSendResult> {
   const request = input ?? { text: '' };
-  const targets = await listChatTargets(orca, request.workspaceId);
+  const scope = await orcaCliScope(orca, request.workspaceId);
+  const targets = scope
+    ? await listCliChatTargets(orca, scope)
+    : await listHostChatTargets(orca, request.workspaceId);
   const target = request.targetId ? targets.find((item) => item.id === request.targetId) : targets[0];
   if (!target) {
     return {
@@ -1194,11 +1196,7 @@ async function sendChat(orca: OrcaWorkerApi, input: ChatSendRequest | undefined)
       error: request.targetId ? `Unknown target: ${request.targetId}` : 'No chat target available'
     };
   }
-  if (target.id.startsWith(ORCA_CLI_TARGET)) {
-    const scope = await orcaCliScope(orca, request.workspaceId);
-    if (!scope) return { ok: false, delivery: 'terminal', targetLabel: target.label, error: 'WSL workspace is no longer reachable' };
-    return sendCliChat(scope, target, request.text, Boolean(request.enter));
-  }
+  if (scope) return sendCliChat(scope, target, request.text, Boolean(request.enter));
   try {
     const res = await orca.host.call('terminal.sendText', {
       terminalId: target.id,

@@ -28,7 +28,7 @@
 //       exists?: (fsPath: string) => MaybePromise<boolean>;      // default: async fs check
 //       timeoutMs?: number;                // bound for the whole call
 //     }
-//   ): Promise<{ workspacePath: string; fsPath: string; distro: string } | null>
+//   ): Promise<{ workspacePath: string; fsPath: string; distro: string; hasGraph: boolean } | null>
 //     workspacePath is the POSIX path from the id; fsPath is the reachable directory
 //     (distroRoot + path segments). Null whenever anything is missing or ambiguous.
 //     `root` is the share the distro was listed under; a plain string means `\\wsl.localhost\`.
@@ -60,7 +60,7 @@ type Resolve = (
   hostId: string | null,
   relativeGraphPath: string,
   probe?: Probe
-) => Promise<{ workspacePath: string; fsPath: string; distro: string } | null>;
+) => Promise<{ workspacePath: string; fsPath: string; distro: string; hasGraph: boolean } | null>;
 type ShareEntry = { name: string; isFile(): boolean };
 type CreateLister = (options?: {
   readdir?: (root: string) => Promise<ShareEntry[]>;
@@ -141,7 +141,8 @@ describe('resolveWorkspaceIdFsPath (issue #3 workspace-id fallback)', () => {
     expect(result).toEqual({
       workspacePath: '/home/nagel/Projects_WSL/repo',
       fsPath: '\\\\wsl.localhost\\debian\\home\\nagel\\Projects_WSL\\repo',
-      distro: 'debian'
+      distro: 'debian',
+      hasGraph: true
     });
   });
 
@@ -185,7 +186,36 @@ describe('resolveWorkspaceIdFsPath (issue #3 workspace-id fallback)', () => {
     expect(result).toBeNull();
   });
 
-  it('returns null when the graph is not reachable in the distro', async () => {
+  it('finds the folder before a first scan, for a named distro and for the only distro that has it', async () => {
+    const resolve = exported<Resolve>('resolveWorkspaceIdFsPath');
+    const folder = (distro: string) => `\\\\wsl.localhost\\${distro}\\home\\nagel\\Projects_WSL\\repo`;
+    expect(
+      await resolve(ID, 'runtime:wsl%3Adebian', GRAPH, { platform: 'win32', exists: existsOnly(folder('debian')) })
+    ).toMatchObject({ distro: 'debian', fsPath: folder('debian'), hasGraph: false });
+
+    const listDistros = () => ['Debian', 'Ubuntu'];
+    expect(
+      await resolve(ID, null, GRAPH, { platform: 'win32', listDistros, exists: existsOnly(folder('Debian')) })
+    ).toMatchObject({ distro: 'Debian', hasGraph: false });
+    expect(
+      await resolve(ID, null, GRAPH, {
+        platform: 'win32',
+        listDistros,
+        exists: existsOnly(folder('Debian'), folder('Ubuntu'))
+      }),
+      'two distros with the folder and no graph are ambiguous'
+    ).toBeNull();
+    expect(
+      await resolve(ID, null, GRAPH, {
+        platform: 'win32',
+        listDistros,
+        exists: existsOnly(folder('Debian'), folder('Ubuntu'), uncGraph('Ubuntu', '/home/nagel/Projects_WSL/repo'))
+      }),
+      'a distro with the graph wins over one with only the folder'
+    ).toMatchObject({ distro: 'Ubuntu', hasGraph: true });
+  });
+
+  it('returns null when neither the graph nor the folder is reachable in the distro', async () => {
     const resolve = exported<Resolve>('resolveWorkspaceIdFsPath');
     expect(
       await resolve(ID, 'runtime:wsl%3Adebian', GRAPH, { platform: 'win32', exists: () => false })
@@ -370,7 +400,7 @@ describe('resolveWorkspaceIdFsPath review findings (issue #3)', () => {
       listDistros: async () => [{ distro: 'Debian', root: LEGACY }],
       exists: existsOnly(`${fsPath}\\graphify-out\\graph.json`)
     });
-    expect(result).toEqual({ workspacePath: '/home/nagel/Projects_WSL/repo', fsPath, distro: 'Debian' });
+    expect(result).toEqual({ workspacePath: '/home/nagel/Projects_WSL/repo', fsPath, distro: 'Debian', hasGraph: true });
   });
 
   it('returns null within timeoutMs when the distro listing never settles', async () => {

@@ -2078,6 +2078,9 @@ function resolveGraphFilePath(repoDir2, relativeGraphPath = "graphify-out/graph.
   }
   return candidate;
 }
+function missingGraphError(relativeGraphPath) {
+  return `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`;
+}
 function loadGraphifyFromDir(repoDir2, relativeGraphPath = "graphify-out/graph.json") {
   const graphPath = resolveGraphFilePath(repoDir2, relativeGraphPath);
   const headCommit = resolveGitHead(repoDir2);
@@ -2087,7 +2090,7 @@ function loadGraphifyFromDir(repoDir2, relativeGraphPath = "graphify-out/graph.j
       rawAnalysis: null,
       graphPath,
       headCommit,
-      error: `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`
+      error: missingGraphError(relativeGraphPath)
     };
   }
   let rawGraphText = "";

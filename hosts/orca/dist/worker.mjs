@@ -2075,6 +2075,9 @@ function resolveGraphFilePath(repoDir, relativeGraphPath = "graphify-out/graph.j
   }
   return candidate;
 }
+function missingGraphError(relativeGraphPath) {
+  return `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`;
+}
 function loadGraphifyFromDir(repoDir, relativeGraphPath = "graphify-out/graph.json") {
   const graphPath = resolveGraphFilePath(repoDir, relativeGraphPath);
   const headCommit = resolveGitHead(repoDir);
@@ -2084,7 +2087,7 @@ function loadGraphifyFromDir(repoDir, relativeGraphPath = "graphify-out/graph.js
       rawAnalysis: null,
       graphPath,
       headCommit,
-      error: `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`
+      error: missingGraphError(relativeGraphPath)
     };
   }
   let rawGraphText = "";
@@ -7633,15 +7636,15 @@ function execFileText(file, args, options) {
       maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
       windowsHide: true,
       encoding: "buffer"
-    }, (error, stdout, stderr) => resolve({ stdout: decode(stdout, options.utf16), stderr: decode(stderr, options.utf16), error }));
+    }, (error, stdout, stderr) => resolve({ stdout: decodeOutput(stdout), stderr: decodeOutput(stderr), error }));
   });
 }
-function decode(output, utf16) {
+function decodeOutput(output) {
   if (!output)
     return "";
   if (typeof output === "string")
     return output;
-  return utf16 ? output.toString("utf16le").replace(/\0/g, "") : output.toString("utf8");
+  return output.includes(0) ? output.toString("utf16le").replace(/\0/g, "") : output.toString("utf8");
 }
 function findExecutable(name, dirs) {
   for (const dir of dirs) {
@@ -8141,15 +8144,10 @@ async function resolveWorkspaceIdFsPathInner(workspaceId, hostId, relativeGraphP
   }
   const listed = await readDistroEntries(probe?.listDistros ?? sharedWslDistroLister());
   const checks = await Promise.all(listed.map((entry) => acceptDistro(entry.distro, entry.root, workspacePath, relativeGraphPath, distroRoot, exists)));
-  let match = null;
-  for (const candidate of checks) {
-    if (!candidate)
-      continue;
-    if (match)
-      return null;
-    match = candidate;
-  }
-  return match;
+  const found = checks.filter((candidate) => candidate !== null);
+  const withGraph = found.filter((candidate) => candidate.hasGraph);
+  const candidates = withGraph.length > 0 ? withGraph : found;
+  return candidates.length === 1 ? candidates[0] : null;
 }
 function createWslDistroLister(options) {
   const readdir = options?.readdir ?? defaultReaddir;
@@ -8224,9 +8222,10 @@ async function acceptDistro(distro, shareRoot, workspacePath, relativeGraphPath,
     return null;
   const fsPath = workspaceDirectory(distro, shareRoot, workspacePath, distroRoot);
   const graphPath = graphFilePath(fsPath, relativeGraphPath, distroRoot != null);
-  if (!await callExists(exists, graphPath))
+  const hasGraph = await callExists(exists, graphPath);
+  if (!hasGraph && !await callExists(exists, fsPath))
     return null;
-  return { workspacePath, fsPath, distro };
+  return { workspacePath, fsPath, distro, hasGraph };
 }
 function workspaceDirectory(distro, shareRoot, workspacePath, distroRoot) {
   const segments = workspacePath.split("/").filter((segment) => segment.length > 0);
@@ -8299,7 +8298,7 @@ async function listDistrosWithWslExe() {
   const wslExe = resolveWslExe();
   if (!wslExe)
     return [];
-  const result = await execFileText(wslExe, ["--list", "--quiet"], { timeoutMs: WSL_EXE_LIST_TIMEOUT_MS, utf16: true });
+  const result = await execFileText(wslExe, ["--list", "--quiet"], { timeoutMs: WSL_EXE_LIST_TIMEOUT_MS });
   if (result.error)
     return [];
   return result.stdout.split(/\r?\n/).map((name) => name.trim()).filter(isSafeDistroName).map((distro) => ({ distro, root: WSL_LOCALHOST_ROOT }));
@@ -8395,6 +8394,44 @@ function wslDistroOf(workspace, platform = process.platform) {
   } catch {
     return null;
   }
+}
+function cliChatTargets(agents, terminals) {
+  const writable = terminals.filter((terminal) => terminal.handle && terminal.writable !== false);
+  const handleByPane = /* @__PURE__ */ new Map();
+  for (const terminal of writable) {
+    if (terminal.handle && terminal.tabId && terminal.leafId) {
+      handleByPane.set(`${terminal.tabId}:${terminal.leafId}`, terminal.handle);
+    }
+  }
+  const targets = [];
+  const agentHandles = /* @__PURE__ */ new Set();
+  for (const agent of [...agents].sort((a, b) => Number(a.state === "done") - Number(b.state === "done"))) {
+    const handle = agent.kind !== "chat" && agent.paneKey ? handleByPane.get(agent.paneKey) : void 0;
+    let ref;
+    if (handle) {
+      if (agentHandles.has(handle))
+        continue;
+      agentHandles.add(handle);
+      ref = `terminal:${handle}`;
+    } else if (agent.kind !== "terminal" && agent.orcaSessionId) {
+      ref = `agent:${agent.orcaSessionId}`;
+    } else {
+      continue;
+    }
+    targets.push({
+      id: `${ORCA_CLI_TARGET}${ref}`,
+      label: `${agent.agent || "agent"} (${agent.title || agent.state || "open"})`,
+      kind: "agent",
+      agent: agent.agent ?? null,
+      state: agent.state
+    });
+  }
+  for (const { handle, title } of writable) {
+    if (!handle || agentHandles.has(handle))
+      continue;
+    targets.push({ id: `${ORCA_CLI_TARGET}terminal:${handle}`, label: title || handle, kind: "terminal" });
+  }
+  return targets;
 }
 async function sendCliChat(scope, target, text, enter) {
   const ref = target.id.slice(ORCA_CLI_TARGET.length);
@@ -8615,17 +8652,20 @@ async function listedWorkspaces(orca, contextOverride) {
       branch: workspace.branch ?? null
     };
   });
-  if (!projectListed.failed && rows.length === 0 && context?.workspaceId) {
+  const focused = mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ?? (context?.workspaceId ? null : mapped[0] ?? null);
+  if (!focused && !projectListed.failed && context?.workspaceId) {
     const derived = await deriveWorkspaceFromId(context, projectById, relativeGraphPath);
     if (derived) {
-      return { workspaces: [derived], focused: derived, context, projectHostByRepoId };
+      return { workspaces: [derived, ...mapped], focused: derived, context, projectHostByRepoId };
     }
   }
-  const focused = mapped.find((workspace) => isFocusedWorkspace(workspace, context)) ?? (context?.workspaceId ? null : mapped[0] ?? null);
   if (focused) {
     mapped.sort((a, b) => Number(b.id === focused.id) - Number(a.id === focused.id));
   }
   return { workspaces: mapped, focused, context: context ?? null, projectHostByRepoId };
+}
+function workerPlatform() {
+  return wslProbeForTests?.platform ?? process.platform;
 }
 function wslProbeOptions() {
   if (!wslProbeForTests) return {};
@@ -8670,7 +8710,8 @@ async function deriveWorkspaceFromId(context, projectById, relativeGraphPath) {
     hostId,
     branch: context.branch ?? null,
     idDerived: true,
-    resolvedFsPath: resolved.fsPath
+    resolvedFsPath: resolved.fsPath,
+    derivedHasGraph: resolved.hasGraph
   };
 }
 function isUnlistedRemoteFocus(listing) {
@@ -8722,8 +8763,7 @@ function isRemoteUnlistedWorkspace(workspaceId, listing) {
   const hostId = nonEmptyProjectHostId(workspaceId, listing);
   if (hostId && hostId !== "local" && decodeHostId2(hostId) !== "local") return true;
   if (!hostId) {
-    const platform = wslProbeForTests?.platform ?? process.platform;
-    return platform === "win32" && parseWorkspaceIdPath(workspaceId) !== null;
+    return workerPlatform() === "win32" && parseWorkspaceIdPath(workspaceId) !== null;
   }
   return false;
 }
@@ -8856,12 +8896,13 @@ async function loadDerivedIndex(workspace, relativeGraphPath) {
       relativeGraphPath
     };
   } catch (error) {
+    const missing = error.code === "ENOENT";
     return {
       index: new GraphIndex(null, null, {
         workspaceId: workspace.id,
         workspaceName: workspace.displayLabel,
         graphPath,
-        error: `Unable to read ${relativeGraphPath}: ${error instanceof Error ? error.message : String(error)}`
+        error: missing ? missingGraphError(relativeGraphPath) : `Unable to read ${relativeGraphPath}: ${error instanceof Error ? error.message : String(error)}`
       }),
       source: "disk",
       workspacePath: workspace.path,
@@ -8873,6 +8914,10 @@ async function loadDerivedIndex(workspace, relativeGraphPath) {
 async function ensureDiskIndex(orca, workspace) {
   const relativeGraphPath = await readGraphPath(orca);
   if (workspace.idDerived) {
+    if (!workspace.derivedHasGraph) {
+      cache.delete(workspace.id);
+      return (await loadDerivedIndex(workspace, relativeGraphPath)).index;
+    }
     const graphDir2 = workspace.resolvedFsPath ?? null;
     if (graphDir2) {
       watchGraphFile(orca, workspace.id, graphDir2, relativeGraphPath, true);
@@ -8946,7 +8991,7 @@ async function listWorkspaceInfos(orca) {
     const workspaceFs = workspace.idDerived ? workspace.resolvedFsPath ?? null : resolveWorkspaceFsPath(workspace.path, workspace.hostId);
     const projectFs = !workspace.idDerived && workspace.projectPath && workspace.projectPath !== workspace.path ? resolveWorkspaceFsPath(workspace.projectPath, workspace.projectHostId) : null;
     const listedHasGraph = workspaceFs != null && fs6.existsSync(resolveGraphFilePath(workspaceFs, relativeGraphPath)) || projectFs != null && fs6.existsSync(resolveGraphFilePath(projectFs, relativeGraphPath));
-    const hasGraph = workspace.idDerived ? workspace.resolvedFsPath != null : listedHasGraph;
+    const hasGraph = workspace.idDerived ? Boolean(workspace.derivedHasGraph) : listedHasGraph;
     return {
       id: workspace.id,
       name: workspace.displayLabel,
@@ -9006,14 +9051,14 @@ async function syncGraph(orca, input) {
       error: requestedId ? unlistedWorkspaceError(requestedId, listing) : isUnlistedRemoteFocus(listing) ? UNLISTED_RUNTIME_ERROR : NO_WORKSPACE_SCAN_ERROR
     };
   }
-  const distro = wslDistroOf(target);
+  const distro = wslDistroOf(target, workerPlatform());
   if (distro && target.resolvedFsPath) {
     const relativeGraphPath2 = await readGraphPath(orca);
     orca.log(`Running graphify ${mode} in WSL ${distro}:${target.path}`);
     const fsGraphFile = resolveGraphFilePath(target.resolvedFsPath, relativeGraphPath2);
     const result2 = await runGraphifyInWsl(distro, target.path, fsGraphFile, mode);
     if (!result2.ok) return result2;
-    return { ...result2, summary: await reloadAfterSync(orca, target) };
+    return { ...result2, summary: await reloadAfterSync(orca, { ...target, derivedHasGraph: true }) };
   }
   if (target.idDerived) {
     return {
@@ -9054,43 +9099,39 @@ async function reloadAfterSync(orca, target) {
 }
 var unmatchedHostIds = /* @__PURE__ */ new Set();
 async function orcaCliScope(orca, workspaceId) {
-  const { workspaces, focused } = await listedWorkspaces(orca);
-  const workspace = workspaceId ? workspaces.find((item) => item.id === workspaceId) : focused;
-  const distro = wslDistroOf(workspace);
+  const requestedId = concreteWorkspaceId(workspaceId);
+  const listing = await listedWorkspaces(orca);
+  const workspace = requestedId ? findListedWorkspace(listing, requestedId) : listing.focused;
+  const distro = wslDistroOf(workspace, workerPlatform());
   if (!workspace) return null;
   if (!distro) {
     const hostId = workspace.hostId;
-    if (process.platform === "win32" && workspace.idDerived && hostId && !unmatchedHostIds.has(hostId)) {
+    if (workspace.idDerived && hostId && !unmatchedHostIds.has(hostId)) {
       unmatchedHostIds.add(hostId);
       orca.log(`Workspace host id is not a known WSL runtime, Orca CLI fallback skipped: ${hostId}`);
     }
     return null;
   }
-  const environment = await orcaWslEnvironment(distro).catch(() => null);
-  if (!environment) return null;
+  const environment = await orcaWslEnvironment(distro).catch((error) => {
+    orca.log(`Orca CLI host list failed: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  });
+  if (!environment) {
+    orca.log(`No Orca environment found for WSL distro ${distro}, Orca CLI fallback skipped`);
+    return null;
+  }
   return { environment: ["--environment", environment], worktree: ["--worktree", `id:${workspace.id}`] };
 }
-async function listCliChatTargets(scope) {
+async function listCliChatTargets(orca, scope) {
+  const list = (kind) => orcaCliJson([kind, "list", ...scope.worktree, ...scope.environment]).catch((error) => {
+    orca.log(`Orca CLI ${kind} list failed: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  });
   const [agents, terminals] = await Promise.all([
-    orcaCliJson(["agent", "list", ...scope.worktree, ...scope.environment]).then((result) => result.agents ?? []).catch(() => []),
-    orcaCliJson(["terminal", "list", ...scope.worktree, ...scope.environment]).then((result) => result.terminals ?? []).catch(() => [])
+    list("agent"),
+    list("terminal")
   ]);
-  const targets = [];
-  for (const agent of [...agents].sort((a, b) => Number(a.state === "done") - Number(b.state === "done"))) {
-    if (!agent.orcaSessionId) continue;
-    targets.push({
-      id: `${ORCA_CLI_TARGET}agent:${agent.orcaSessionId}`,
-      label: `${agent.agent || "agent"} (${agent.title || agent.state || "open"})`,
-      kind: "agent",
-      agent: agent.agent ?? null,
-      state: agent.state
-    });
-  }
-  for (const terminal of terminals) {
-    if (!terminal.handle || terminal.writable === false) continue;
-    targets.push({ id: `${ORCA_CLI_TARGET}terminal:${terminal.handle}`, label: terminal.title || terminal.handle, kind: "terminal" });
-  }
-  return targets;
+  return cliChatTargets(agents?.agents ?? [], terminals?.terminals ?? []);
 }
 async function openEditor(orca, input) {
   const sourceFile = input?.sourceFile ?? "";
@@ -9203,7 +9244,9 @@ async function resolveWorkspaceId(orca, workspaceId) {
 }
 async function listChatTargets(orca, workspaceId) {
   const scope = await orcaCliScope(orca, workspaceId);
-  if (scope) return listCliChatTargets(scope);
+  return scope ? listCliChatTargets(orca, scope) : listHostChatTargets(orca, workspaceId);
+}
+async function listHostChatTargets(orca, workspaceId) {
   const resolvedId = await resolveWorkspaceId(orca, workspaceId);
   let agents = [];
   try {
@@ -9249,7 +9292,8 @@ async function listChatTargets(orca, workspaceId) {
 }
 async function sendChat(orca, input) {
   const request = input ?? { text: "" };
-  const targets = await listChatTargets(orca, request.workspaceId);
+  const scope = await orcaCliScope(orca, request.workspaceId);
+  const targets = scope ? await listCliChatTargets(orca, scope) : await listHostChatTargets(orca, request.workspaceId);
   const target = request.targetId ? targets.find((item) => item.id === request.targetId) : targets[0];
   if (!target) {
     return {
@@ -9258,11 +9302,7 @@ async function sendChat(orca, input) {
       error: request.targetId ? `Unknown target: ${request.targetId}` : "No chat target available"
     };
   }
-  if (target.id.startsWith(ORCA_CLI_TARGET)) {
-    const scope = await orcaCliScope(orca, request.workspaceId);
-    if (!scope) return { ok: false, delivery: "terminal", targetLabel: target.label, error: "WSL workspace is no longer reachable" };
-    return sendCliChat(scope, target, request.text, Boolean(request.enter));
-  }
+  if (scope) return sendCliChat(scope, target, request.text, Boolean(request.enter));
   try {
     const res = await orca.host.call("terminal.sendText", {
       terminalId: target.id,
