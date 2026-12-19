@@ -1065,17 +1065,17 @@ var require_unweighted = __commonJS({
         }
       }
       if (!found) return null;
-      var path6 = [];
+      var path8 = [];
       while (neighbor) {
-        path6.unshift(neighbor);
+        path8.unshift(neighbor);
         neighbor = predecessor[neighbor];
       }
-      neighbor = successor[path6[path6.length - 1]];
+      neighbor = successor[path8[path8.length - 1]];
       while (neighbor) {
-        path6.push(neighbor);
+        path8.push(neighbor);
         neighbor = successor[neighbor];
       }
-      return path6.length ? path6 : null;
+      return path8.length ? path8 : null;
     }
     function singleSource(graph, source) {
       if (!isGraph(graph))
@@ -1937,7 +1937,7 @@ var require_astar = __commonJS({
       var entry;
       var dist;
       var parent;
-      var path6;
+      var path8;
       var node;
       var qcost;
       var h;
@@ -1967,14 +1967,14 @@ var require_astar = __commonJS({
         dist = item[3];
         parent = item[4];
         if (curnode === target) {
-          path6 = [curnode];
+          path8 = [curnode];
           node = parent;
           while (node !== null) {
-            path6.push(node);
+            path8.push(node);
             node = explored[node];
           }
-          path6.reverse();
-          return path6;
+          path8.reverse();
+          return path8;
         }
         if (explored.hasOwnProperty(curnode)) {
           if (explored[curnode] === null) continue;
@@ -2008,7 +2008,7 @@ var require_graphology_shortest_path = __commonJS({
 });
 
 // src/mcp.ts
-import path5 from "node:path";
+import path7 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // plugin-version:plugin-version
@@ -2078,6 +2078,9 @@ function resolveGraphFilePath(repoDir2, relativeGraphPath = "graphify-out/graph.
   }
   return candidate;
 }
+function missingGraphError(relativeGraphPath) {
+  return `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`;
+}
 function loadGraphifyFromDir(repoDir2, relativeGraphPath = "graphify-out/graph.json") {
   const graphPath = resolveGraphFilePath(repoDir2, relativeGraphPath);
   const headCommit = resolveGitHead(repoDir2);
@@ -2087,7 +2090,7 @@ function loadGraphifyFromDir(repoDir2, relativeGraphPath = "graphify-out/graph.j
       rawAnalysis: null,
       graphPath,
       headCommit,
-      error: `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`
+      error: missingGraphError(relativeGraphPath)
     };
   }
   let rawGraphText = "";
@@ -7077,26 +7080,26 @@ var GraphIndex = class _GraphIndex {
       const rotated = [...cycle.slice(minIdx), ...cycle.slice(0, minIdx)];
       return rotated.join(" -> ");
     };
-    const dfs = (start, curr, path6, visited) => {
+    const dfs = (start, curr, path8, visited) => {
       if (cycles.length >= top)
         return;
       const neighbors = adj.get(curr);
       if (!neighbors)
         return;
       for (const next of neighbors) {
-        if (next === start && path6.length >= 2) {
-          const key = canonicalKey(path6);
+        if (next === start && path8.length >= 2) {
+          const key = canonicalKey(path8);
           if (!seenKeys.has(key)) {
             seenKeys.add(key);
-            cycles.push({ files: [...path6, start], length: path6.length });
+            cycles.push({ files: [...path8, start], length: path8.length });
           }
           continue;
         }
-        if (!visited.has(next) && next > start && path6.length < maxLength) {
+        if (!visited.has(next) && next > start && path8.length < maxLength) {
           visited.add(next);
-          path6.push(next);
-          dfs(start, next, path6, visited);
-          path6.pop();
+          path8.push(next);
+          dfs(start, next, path8, visited);
+          path8.pop();
           visited.delete(next);
         }
       }
@@ -7607,9 +7610,13 @@ var GraphIndex = class _GraphIndex {
 };
 
 // ../../packages/core/dist/runner.js
+import fs3 from "node:fs";
+import os from "node:os";
+import path3 from "node:path";
+
+// ../../packages/core/dist/exec.js
 import { execFile } from "node:child_process";
 import fs2 from "node:fs";
-import os from "node:os";
 import path2 from "node:path";
 
 // ../../packages/core/dist/context-packet.js
@@ -7854,10 +7861,10 @@ function buildContextPacket(index, req) {
 }
 
 // ../../packages/core/dist/nav-bridge.js
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import os2 from "node:os";
-import path3 from "node:path";
-var NAV_BRIDGE_FILE = path3.join(os2.tmpdir(), "graphify-studio-nav.json");
+import path4 from "node:path";
+var NAV_BRIDGE_FILE = path4.join(os2.tmpdir(), "graphify-studio-nav.json");
 var ALLOWED_LENSES = /* @__PURE__ */ new Set(["map", "dag", "radar"]);
 var ALLOWED_DAG_MODES = /* @__PURE__ */ new Set(["community", "ego", "blast", "path"]);
 function sanitizeNavPayload(raw) {
@@ -7904,15 +7911,15 @@ function writeNavSignal(payload, filePath = NAV_BRIDGE_FILE) {
     ts,
     payload: clean
   };
-  fs3.mkdirSync(path3.dirname(filePath), { recursive: true });
-  fs3.writeFileSync(filePath, JSON.stringify(envelope), "utf8");
+  fs4.mkdirSync(path4.dirname(filePath), { recursive: true });
+  fs4.writeFileSync(filePath, JSON.stringify(envelope), "utf8");
   return envelope;
 }
 function readNavSignal(filePath = NAV_BRIDGE_FILE) {
-  if (!fs3.existsSync(filePath))
+  if (!fs4.existsSync(filePath))
     return null;
   try {
-    const raw = JSON.parse(fs3.readFileSync(filePath, "utf8"));
+    const raw = JSON.parse(fs4.readFileSync(filePath, "utf8"));
     if (typeof raw?.ts !== "number" || !Number.isFinite(raw.ts))
       return null;
     const payload = sanitizeNavPayload(raw.payload);
@@ -7925,8 +7932,12 @@ function readNavSignal(filePath = NAV_BRIDGE_FILE) {
 }
 
 // ../../packages/core/dist/remote-workspace.js
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
+
+// ../../packages/core/dist/orca-cli.js
+import os3 from "node:os";
+import path6 from "node:path";
 
 // src/mcp.ts
 var PROTOCOL_VERSION = "2024-11-05";
@@ -8032,10 +8043,10 @@ function optionalString(args, key) {
 }
 function repoDir(args) {
   const given = optionalString(args, "repoPath");
-  return path5.resolve(given ?? process.cwd());
+  return path7.resolve(given ?? process.cwd());
 }
 function loadIndex(dir) {
-  const name = path5.basename(dir) || dir;
+  const name = path7.basename(dir) || dir;
   return GraphIndex.fromDirectory(dir, dir, name);
 }
 function resolveNode(index, query) {
@@ -8284,7 +8295,7 @@ function runningAsCli() {
   const entry = process.argv[1];
   if (!entry) return false;
   try {
-    return import.meta.url === pathToFileURL(path5.resolve(entry)).href;
+    return import.meta.url === pathToFileURL(path7.resolve(entry)).href;
   } catch {
     return false;
   }

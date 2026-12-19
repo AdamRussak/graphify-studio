@@ -9,6 +9,7 @@ import { SERVER_INFO, handleMcpRequest } from '../dist/mcp.mjs';
 import * as worker from '../dist/worker.mjs';
 import {
   DERIVED_ID,
+  DERIVED_PATH,
   DERIVED_REPO_ID,
   FOCUSED_NAME,
   LOCAL_ID,
@@ -19,7 +20,9 @@ import {
   WSL_LEGACY_SHARE,
   buildScenario,
   derivedProject,
+  installFakeWindowsCli,
   workspaceRow,
+  writeGraph,
   type Scenario,
   type ScenarioOptions
 } from './test-support/scenarios';
@@ -822,7 +825,41 @@ test('S5: keeps the runtime message when no distro is known or listable', async 
 });
 
 test('S5: keeps the runtime message when the derived path is unreachable', async () => {
-  await runScenario(buildScenario('S5'), expectRuntimeMessage);
+  const scenario = buildScenario('S5', { distros: {}, probe: { listDistros: () => ['debian'] } });
+  await runScenario(scenario, expectRuntimeMessage);
+});
+
+test('S5: a WSL folder without a graph says how to create one, and loads it once it exists', async () => {
+  const scenario = buildScenario('S5');
+  await runScenario(scenario, async (mounted) => {
+    const before = await mounted.request('graph.summary', {});
+    assert.equal(before.loaded, false);
+    assert.equal(before.workspaceId, DERIVED_ID);
+    assert.match(before.error ?? '', /No graph found.*graphify extract/);
+    const [row] = await mounted.request('workspaces.list', {});
+    assert.equal(row?.hasGraph, false);
+
+    writeGraph(path.join(scenario.distroRoot, 'debian', DERIVED_PATH), SAMPLE_GRAPH);
+    const after = await mounted.request('graph.summary', {});
+    assert.equal(after.loaded, true, after.error ?? 'a graph created outside the panel must load');
+  });
+});
+
+test('S5: a focused WSL workspace loads while local workspaces are listed too', async () => {
+  const scenario = buildScenario('S5', {
+    distros: { debian: SAMPLE_GRAPH },
+    localGraph: ONE_NODE_GRAPH,
+    workspaces: (localDir) => [workspaceRow(LOCAL_ID, localDir, 'local')]
+  });
+  await runScenario(scenario, async (mounted) => {
+    const summary = await mounted.request('graph.summary', {});
+    assert.equal(summary.workspaceId, DERIVED_ID);
+    assert.equal(summary.stats.nodes, 3);
+    const rows = await mounted.request('workspaces.list', {});
+    assert.deepEqual(rows.map((row) => row.id), [DERIVED_ID, LOCAL_ID]);
+    const local = await mounted.request('graph.summary', { workspaceId: LOCAL_ID });
+    assert.equal(local.stats.nodes, 1);
+  });
 });
 
 test('S5: keeps the runtime message for ids it cannot parse and off win32', async () => {
@@ -1580,4 +1617,78 @@ test('S10: graph.sync never runs graphify against the derived path', async () =>
     }
     assert.equal(scenario.graphifyRan(), false, 'graphify must not be spawned for an id-derived path');
   });
+});
+
+// The fakes are POSIX scripts named wsl.exe and orca.exe, so these three do nothing on real Windows.
+const canFakeWindowsCli = process.platform !== 'win32';
+
+test('S12: a first scan of a WSL workspace runs graphify in the distro and loads the new graph', async () => {
+  if (!canFakeWindowsCli) return;
+  const scenario = buildScenario('S12', { distros: { debian: null } });
+  const cli = installFakeWindowsCli(scenario);
+  try {
+    await runScenario(scenario, async (mounted) => {
+      const sync = await mounted.request('graph.sync', { mode: 'update' });
+      assert.equal(sync.ok, true, sync.error);
+      assert.equal(sync.mode, 'extract');
+      assert.equal(sync.summary?.loaded, true, sync.summary?.error);
+      const [call] = cli.calls('wsl.exe');
+      assert.deepEqual(call?.slice(0, 5), ['-d', 'debian', '--cd', DERIVED_PATH, '--']);
+      assert.equal(scenario.graphifyRan(), false, 'the Windows-side graphify must not run');
+    });
+  } finally {
+    cli.restore();
+  }
+});
+
+test('S12: chat in a WSL workspace sends to a terminal agent through its terminal, never agent send', async () => {
+  if (!canFakeWindowsCli) return;
+  const scenario = buildScenario('S12');
+  const cli = installFakeWindowsCli(scenario);
+  try {
+    await runScenario(scenario, async (mounted) => {
+      const targets = await mounted.request('chat.targets', { workspaceId: DERIVED_ID });
+      assert.deepEqual(
+        targets.map((target) => target.id),
+        ['orca-cli:terminal:term_agent', 'orca-cli:agent:session_chat', 'orca-cli:terminal:term_shell']
+      );
+      const sent = await mounted.request('chat.send', { workspaceId: DERIVED_ID, text: '--json', enter: true });
+      assert.equal(sent.ok, true, sent.error);
+      const chat = await mounted.request('chat.send', {
+        workspaceId: DERIVED_ID,
+        targetId: 'orca-cli:agent:session_chat',
+        text: 'hi',
+        enter: true
+      });
+      assert.equal(chat.ok, true, chat.error);
+      const env = ['--environment', 'Debian (WSL)'];
+      assert.deepEqual(
+        cli.calls('orca.exe').filter((args) => args[1] === 'send'),
+        [
+          ['terminal', 'send', '--terminal', 'term_agent', '--text=--json', '--enter', ...env, '--json'],
+          ['agent', 'send', '--id=session_chat', '--text=hi', ...env, '--json']
+        ]
+      );
+    });
+  } finally {
+    cli.restore();
+  }
+});
+
+test('S12: agent.launch in a WSL workspace goes through the Orca CLI, not the host API', async () => {
+  if (!canFakeWindowsCli) return;
+  const scenario = buildScenario('S12');
+  const cli = installFakeWindowsCli(scenario);
+  try {
+    await runScenario(scenario, async (mounted) => {
+      const launched = await mounted.request('agent.launch', { agent: 'claude', prompt: 'go' });
+      assert.equal(launched.ok, true, launched.error);
+      const [call] = cli.calls('orca.exe').filter((args) => args[1] === 'launch');
+      assert.ok(call?.includes(`id:${DERIVED_ID}`));
+      assert.ok(call?.includes('--prompt=go'));
+      assert.equal(scenario.host.calls.filter((item) => item.method === 'agent.launch').length, 0);
+    });
+  } finally {
+    cli.restore();
+  }
 });

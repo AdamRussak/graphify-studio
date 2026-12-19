@@ -1,23 +1,23 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { GraphSyncMode, GraphSyncResult } from '@graphify-studio/protocol';
+import { execFileText, findExecutable, pathDirs, resolveWslExe } from './exec.js';
 import { resolveGraphFilePath } from './loader.js';
+
+type SyncResult = Omit<GraphSyncResult, 'summary'>;
 
 const inFlightRepos = new Set<string>();
 const SYNC_TIMEOUT_MS = 115_000;
 const MAX_OUTPUT_CHARS = 3000;
 
+function extraBinDirs(): string[] {
+  return [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+}
+
 function augmentedPath(currentPath = process.env.PATH ?? ''): string {
-  const home = os.homedir();
-  const candidates = [
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin'
-  ];
   const parts = currentPath.split(path.delimiter).filter(Boolean);
-  for (const dir of candidates) {
+  for (const dir of extraBinDirs()) {
     if (!parts.includes(dir)) parts.unshift(dir);
   }
   return parts.join(path.delimiter);
@@ -31,21 +31,8 @@ export function resolveGraphifyBin(): string | null {
     }
     return override;
   }
-
-  const home = os.homedir();
-  const searchDirs = [
-    ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean),
-    path.join(home, '.local', 'bin'),
-    '/opt/homebrew/bin',
-    '/usr/local/bin'
-  ];
-
   const exeName = process.platform === 'win32' ? 'graphify.exe' : 'graphify';
-  for (const dir of searchDirs) {
-    const full = path.join(dir, exeName);
-    if (fs.existsSync(full)) return full;
-  }
-  return null;
+  return findExecutable(exeName, [...pathDirs(), ...extraBinDirs()]);
 }
 
 function truncateTail(text: string): string {
@@ -54,82 +41,85 @@ function truncateTail(text: string): string {
   return trimmed.slice(trimmed.length - MAX_OUTPUT_CHARS);
 }
 
+function graphifyArgs(mode: GraphSyncMode, graphFile: string): { mode: GraphSyncMode; args: string[] } {
+  const effective: GraphSyncMode = mode === 'update' && !fs.existsSync(graphFile) ? 'extract' : mode;
+  return { mode: effective, args: effective === 'extract' ? ['extract', '.', '--code-only'] : ['update', '.'] };
+}
+
+/** Shared by the local and the WSL runner: one scan per key, output folded into a SyncResult. */
+async function runGraphifyProcess(
+  key: string,
+  mode: GraphSyncMode,
+  command: string,
+  run: () => Promise<{ stdout: string; stderr: string; error: Error | null }>
+): Promise<SyncResult> {
+  if (inFlightRepos.has(key)) {
+    return { ok: false, mode, durationMs: 0, command, error: 'A graphify scan is already running for this workspace.' };
+  }
+  const startedAt = Date.now();
+  inFlightRepos.add(key);
+  try {
+    const result = await run();
+    const durationMs = Date.now() - startedAt;
+    const output = truncateTail([result.stdout, result.stderr].filter(Boolean).join('\n')) || undefined;
+    if (result.error) {
+      return { ok: false, mode, durationMs, command, output, error: result.error.message || `graphify ${mode} failed` };
+    }
+    return { ok: true, mode, durationMs, command, output };
+  } finally {
+    inFlightRepos.delete(key);
+  }
+}
+
 export async function runGraphifySync(
   repoDir: string,
   mode: GraphSyncMode = 'update',
   relativeGraphPath = 'graphify-out/graph.json'
-): Promise<Omit<GraphSyncResult, 'summary'>> {
-  const startedAt = Date.now();
+): Promise<SyncResult> {
   const resolvedRepo = path.resolve(repoDir);
-  const graphFile = resolveGraphFilePath(resolvedRepo, relativeGraphPath);
-  const effectiveMode: GraphSyncMode =
-    mode === 'update' && !fs.existsSync(graphFile) ? 'extract' : mode;
-  const args = effectiveMode === 'extract' ? ['extract', '.', '--code-only'] : ['update', '.'];
-  const command = `graphify ${args.join(' ')}`;
-
-  if (inFlightRepos.has(resolvedRepo)) {
-    return {
-      ok: false,
-      mode: effectiveMode,
-      durationMs: 0,
-      command,
-      error: 'A graphify scan is already running for this workspace.'
-    };
-  }
-
+  const graphify = graphifyArgs(mode, resolveGraphFilePath(resolvedRepo, relativeGraphPath));
+  const command = `graphify ${graphify.args.join(' ')}`;
   const bin = resolveGraphifyBin();
   if (!bin) {
     return {
       ok: false,
-      mode: effectiveMode,
-      durationMs: Date.now() - startedAt,
+      mode: graphify.mode,
+      durationMs: 0,
       command,
       error: 'graphify CLI not found. Install with: uv tool install "graphifyy[leiden,watch]"'
     };
   }
+  return runGraphifyProcess(resolvedRepo, graphify.mode, command, () =>
+    execFileText(bin, graphify.args, {
+      cwd: resolvedRepo,
+      timeoutMs: SYNC_TIMEOUT_MS,
+      env: { ...process.env, PATH: augmentedPath(process.env.PATH) }
+    })
+  );
+}
 
-  inFlightRepos.add(resolvedRepo);
-  try {
-    const result = await new Promise<{ stdout: string; stderr: string; err: Error | null }>((resolve) => {
-      execFile(
-        bin,
-        args,
-        {
-          cwd: resolvedRepo,
-          timeout: SYNC_TIMEOUT_MS,
-          maxBuffer: 4 * 1024 * 1024,
-          env: {
-            ...process.env,
-            PATH: augmentedPath(process.env.PATH)
-          }
-        },
-        (err, stdout, stderr) => {
-          resolve({ stdout: stdout ?? '', stderr: stderr ?? '', err });
-        }
-      );
-    });
-
-    const durationMs = Date.now() - startedAt;
-    const combined = truncateTail([result.stdout, result.stderr].filter(Boolean).join('\n'));
-    if (result.err) {
-      return {
-        ok: false,
-        mode: effectiveMode,
-        durationMs,
-        command,
-        output: combined || undefined,
-        error: result.err.message || `graphify ${effectiveMode} failed`
-      };
-    }
-
-    return {
-      ok: true,
-      mode: effectiveMode,
-      durationMs,
-      command,
-      output: combined || undefined
-    };
-  } finally {
-    inFlightRepos.delete(resolvedRepo);
+/**
+ * Runs graphify inside a WSL distro through wsl.exe, for workspaces in a WSL runtime that the
+ * Windows worker can only read over \\wsl.localhost. `fsGraphFile` is that readable path of
+ * graph.json, used to pick update vs extract. Only `distro` and `linuxPath` vary; the shell
+ * script is fixed.
+ */
+export async function runGraphifyInWsl(
+  distro: string,
+  linuxPath: string,
+  fsGraphFile: string,
+  mode: GraphSyncMode = 'update'
+): Promise<SyncResult> {
+  const graphify = graphifyArgs(mode, fsGraphFile);
+  const command = `graphify ${graphify.args.join(' ')}`;
+  const wslExe = resolveWslExe();
+  if (!wslExe || !/^[A-Za-z0-9._-]+$/.test(distro) || !linuxPath.startsWith('/') || linuxPath.split('/').includes('..')) {
+    return { ok: false, mode: graphify.mode, durationMs: 0, command, error: 'Cannot run graphify in this WSL workspace.' };
   }
+  // Login shell so ~/.local/bin (uv tools) is on PATH; fall back to uv's default location.
+  const args = graphify.args.join(' ');
+  const script = `if command -v graphify >/dev/null 2>&1; then exec graphify ${args}; else exec "$HOME/.local/bin/graphify" ${args}; fi`;
+  return runGraphifyProcess(`wsl:${distro}:${linuxPath}`, graphify.mode, command, () =>
+    execFileText(wslExe, ['-d', distro, '--cd', linuxPath, '--', 'bash', '-lc', script], { timeoutMs: SYNC_TIMEOUT_MS })
+  );
 }

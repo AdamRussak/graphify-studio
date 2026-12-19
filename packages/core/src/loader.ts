@@ -79,6 +79,10 @@ export function resolveGraphFilePath(repoDir: string, relativeGraphPath = 'graph
   return candidate;
 }
 
+export function missingGraphError(relativeGraphPath: string): string {
+  return `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`;
+}
+
 export function loadGraphifyFromDir(
   repoDir: string,
   relativeGraphPath = 'graphify-out/graph.json'
@@ -92,7 +96,7 @@ export function loadGraphifyFromDir(
       rawAnalysis: null,
       graphPath,
       headCommit,
-      error: `No graph found at ${relativeGraphPath}. Run: graphify extract . --code-only`
+      error: missingGraphError(relativeGraphPath)
     };
   }
 

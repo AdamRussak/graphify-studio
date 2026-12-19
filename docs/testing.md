@@ -103,7 +103,7 @@ GitHub's runners cannot run it:
 - **Linux:** headless `orca serve` has no plugin service. With Orca 1.4.312, both the server tarball and the `.deb` start, but `orca plugin dev load` fails with `Plugin service is not available on this runtime`.
 - **macOS:** the runners have no Docker, which S7 and the `known-limitation` test need.
 
-Every pull request still has to pass the mock scenarios: S1–S10, with S7m standing in for S7.
+Every pull request still has to pass the mock scenarios: S1–S10 and S12, with S7m standing in for S7.
 
 **Follow-up:** revisit this when Orca ships a headless plugin service on Linux. Watch the Orca release notes and the nightly canary. The canary only shows that the plugin tests pass on the latest Orca, so to confirm the service exists, try `orca plugin dev load` against a headless `orca serve` on Linux.
 
@@ -137,15 +137,16 @@ The scenarios come from [issue #3](https://github.com/AdamRussak/graphify-studio
 | **S1** | A local workspace with a graph loads, and sync runs graphify. A listed WSL workspace with a readable path also loads. | ✓ | ✓ (load only) | |
 | **S2** | A local workspace without a graph says to run `graphify extract`. | ✓ | ✓ | |
 | **S3** | On Windows, the project's `hostId` names the WSL distro, and the graph loads from `\\wsl.localhost`. | ✓ | | via S11 |
-| **S4** | On Windows with an unknown distro, the graph loads only if exactly one distro has it. Two matches keep the runtime message. | ✓ | | via S11 (one match) |
-| **S5** | A focused WSL workspace missing from `workspace.list` gets the remote-runtime message, not "No workspace is open". Includes the `\\wsl$\` fallback and a failing `project.list`. | ✓ | | |
+| **S4** | On Windows with an unknown distro, the graph loads only if exactly one distro has it (or, before a first scan, exactly one has the folder). Two matches keep the runtime message. | ✓ | | via S11 (one match) |
+| **S5** | A focused WSL workspace missing from `workspace.list` loads when its folder can be found, also next to listed local workspaces. Otherwise it gets the remote-runtime message, not "No workspace is open". Includes the `\\wsl$\` fallback and a failing `project.list`. | ✓ | | |
 | **S6** | An SSH workspace is reported as out of reach. It never uses the WSL fallback and never runs graphify. | ✓ | | |
 | **S7** | A workspace in a paired remote runtime is reported as not open, never as a local graph. | | ✓ | |
 | **S7m** | The mock side of S7: a request for an unlisted workspace never gets another workspace's graph, sync, editor or agent. Also covers the error wording, the `none` sentinel, ID and path mapping, and focus changes. | ✓ | | |
 | **S8** | The `graph.json` editor waits for a document that arrives late, and never falls back to a workspace lookup. | ✓ (UI) | | |
 | **S9** | A WSL share that hangs gives the runtime message within a time limit and is not read again while cached. | ✓ | | |
-| **S10** | Sync never runs graphify against a path derived from a workspace ID. | ✓ | | |
+| **S10** | Sync never runs the Windows-side graphify against a path derived from a workspace ID. | ✓ | | |
 | **S11** | The default WSL lookup finds a real distro, with and without a `hostId`. | | | ✓ |
+| **S12** | In a WSL workspace, a scan (including the first) runs graphify through `wsl.exe`, and chat and agent launch go through Orca's CLI. Uses fake `wsl.exe` and `orca.exe` programs. | ✓ | | |
 
 Where the tests are:
 
