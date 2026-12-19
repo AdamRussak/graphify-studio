@@ -1,0 +1,33 @@
+{
+  "directed": true,
+  "graph": { "schema_version": "1", "graphify_version": "0.1.0" },
+  "nodes": [
+    {
+      "id": "alpha",
+      "label": "alpha",
+      "community": "core",
+      "file_type": "code",
+      "source_file": "src/alpha.ts",
+      "source_location": "L10"
+    },
+    {
+      "id": "beta",
+      "label": "beta",
+      "community": "core",
+      "file_type": "code",
+      "source_file": "src/beta.ts",
+      "source_location": "L4"
+    },
+    {
+      "id": "ext_dep",
+      "label": "external_dep",
+      "community": "core",
+      "file_type": "concept",
+      "external": true
+    }
+  ],
+  "links": [
+    { "source": "alpha", "target": "beta", "relation": "calls", "confidence": "EXTRACTED", "weight": 1 },
+    { "source": "alpha", "target": "ext_dep", "relation": "uses", "confidence": "INFERRED", "weight": 1 }
+  ]
+}

@@ -15,15 +15,27 @@
     "build:vscode": "npm --workspace=./hosts/vscode run build",
     "build": "npm run build:protocol && npm run build:core && npm run build:ui && npm run build:orca && npm run build:vscode",
     "typecheck": "npm --workspace=@graphify-studio/protocol run typecheck && npm --workspace=@graphify-studio/core run typecheck && npm --workspace=@graphify-studio/ui run typecheck && npm --workspace=@graphify-studio/orca run typecheck && npm --workspace=./hosts/vscode run typecheck",
-    "test": "npm --workspace=@graphify-studio/core run test && npm --workspace=@graphify-studio/ui run test && npm --workspace=./hosts/vscode run test && orca plugin test hosts/orca --json",
+    "lint": "eslint .",
+    "test:unit": "npm --workspace=@graphify-studio/core run test && npm --workspace=@graphify-studio/ui run test && npm --workspace=./hosts/vscode run test",
+    "test:orca": "orca plugin test hosts/orca --json",
+    "test:e2e:host": "node --test e2e/orca-host/*.test.mjs",
+    "test:ci": "node --test tests/ci/*.test.mjs",
+    "check:dist": "npm run build && git diff --exit-code -- hosts/orca/dist",
+    "test": "npm run test:unit && npm run test:orca",
     "package:vscode": "npm run build:protocol && npm run build:core && npm run build:ui && npm --workspace=./hosts/vscode run package",
     "install:vscode": "npm run package:vscode && code --install-extension hosts/vscode/graphify-studio-$(node -p \"require('./hosts/vscode/package.json').version\").vsix --force",
     "update:orca": "npm run build:protocol && npm run build:core && npm run build:ui && npm run build:orca && orca plugin update local.graphify-studio"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^22.10.0",
     "esbuild": "^0.25.0",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^3.0.5",
+    "yaml": "^2.9.1"
   }
 }

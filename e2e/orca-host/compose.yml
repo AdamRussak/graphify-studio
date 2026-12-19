@@ -1,0 +1,28 @@
+# Remote runtime for the real-Orca host e2e. The harness sets ORCA_VERSION,
+# ORCA_PORT, SERVER_SHA256 and WITH_GRAPH. `down` interpolates the required
+# ones too, so every compose invocation needs that env. The port is published
+# on loopback only.
+services:
+  remote-runtime:
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ORCA_VERSION: ${ORCA_VERSION:?set ORCA_VERSION}
+        SERVER_SHA256: ${SERVER_SHA256:?set SERVER_SHA256}
+    image: graphify-studio-e2e-remote-runtime:${ORCA_VERSION:?set ORCA_VERSION}
+    init: true
+    environment:
+      WITH_GRAPH: ${WITH_GRAPH:-true}
+      ORCA_PORT: ${ORCA_PORT:?set ORCA_PORT}
+      ORCA_USER_DATA_PATH: /var/lib/orca-e2e
+    ports:
+      - "127.0.0.1:${ORCA_PORT:?set ORCA_PORT}:${ORCA_PORT:?set ORCA_PORT}"
+    labels:
+      graphify-e2e: "1"
+
+networks:
+  default:
+    labels:
+      graphify-e2e: "1"

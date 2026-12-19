@@ -70,7 +70,9 @@ export function FlowDagLens({
   const [depth, setDepth] = useState<number>(2);
   const [includeInferred, setIncludeInferred] = useState(true);
   const [selectedRelations, setSelectedRelations] = useState<string[]>([]);
-  const [targetNodeId, setTargetNodeId] = useState<string>(() => summary.gods[1]?.id ?? summary.gods[0]?.id ?? '');
+  const [targetNodeId, setTargetNodeId] = useState<string>(
+    () => externalTargetNodeId ?? summary.gods[1]?.id ?? summary.gods[0]?.id ?? ''
+  );
   const [subgraph, setSubgraph] = useState<SubgraphResult | null>(null);
   const [flowNodes, setFlowNodes] = useState<Array<Node<FlowNodeCardData>>>([]);
   const [flowEdges, setFlowEdges] = useState<Edge[]>([]);
@@ -83,14 +85,23 @@ export function FlowDagLens({
 
   useEffect(() => {
     setSelectedRelations([]);
-    setTargetNodeId(summary.gods[1]?.id ?? summary.gods[0]?.id ?? '');
-  }, [workspaceId, summary.gods]);
+  }, [workspaceId]);
 
+  // Replace the target only when the workspace or the external target changes.
+  // A summary refresh keeps a picked target, and fills gods[1] only while none is set.
+  const targetScopeRef = useRef({ workspaceId, externalTargetNodeId });
   useEffect(() => {
-    if (externalTargetNodeId) {
-      setTargetNodeId(externalTargetNodeId);
+    const previous = targetScopeRef.current;
+    const scopeChanged =
+      previous.workspaceId !== workspaceId || previous.externalTargetNodeId !== externalTargetNodeId;
+    targetScopeRef.current = { workspaceId, externalTargetNodeId };
+    const fallback = externalTargetNodeId ?? summary.gods[1]?.id ?? summary.gods[0]?.id ?? '';
+    if (scopeChanged) {
+      setTargetNodeId(fallback);
+      return;
     }
-  }, [externalTargetNodeId]);
+    setTargetNodeId((current) => current || fallback);
+  }, [workspaceId, externalTargetNodeId, summary.gods]);
 
   const effectiveFocusId =
     focusNodeId ?? summary.defaultFocusNodeId ?? summary.gods[0]?.id ?? '';
@@ -119,6 +130,11 @@ export function FlowDagLens({
     );
   };
 
+  const requestedRelations = useMemo(
+    () => selectedRelations.filter((relation) => availableRelations.includes(relation)),
+    [selectedRelations, availableRelations]
+  );
+
   useEffect(() => {
     let cancelled = false;
 
@@ -132,7 +148,7 @@ export function FlowDagLens({
           targetNodeId: mode === 'path' ? targetNodeId || undefined : undefined,
           communityId: mode === 'community' ? effectiveCommunityId || undefined : undefined,
           depth,
-          relations: selectedRelations.length > 0 ? selectedRelations : undefined,
+          relations: requestedRelations.length > 0 ? requestedRelations : undefined,
           includeInferred,
           maxNodes: 120,
           language: language || undefined,
@@ -195,7 +211,7 @@ export function FlowDagLens({
     targetNodeId,
     effectiveCommunityId,
     depth,
-    selectedRelations,
+    requestedRelations,
     includeInferred,
     language,
     folder,

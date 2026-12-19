@@ -1,0 +1,160 @@
+name: Release
+
+# Releases main after CI passes on it: next patch version (or the manual
+# `version` input), version files bumped, hosts/orca/dist rebuilt, tests run,
+# then a release commit is tagged vX.Y.Z and a GitHub release is created.
+#
+# The release commit is NOT pushed to main. Its parent is the main commit CI
+# tested; only the tag is pushed, so this works when main is protected against
+# direct pushes. main keeps the version of the last manual bump; the tags are
+# the source of truth for versions (scripts/next-version.mjs reads them).
+# The Orca community catalog installs the newest vX.Y.Z tag, so keep that format.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release instead of the next patch (X.Y.Z, above the latest tag). Empty = next patch.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+# One release at a time; a queued release waits instead of cancelling the running one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # workflow_run: only a successful CI run for a push to main, and never for a
+    # release commit (a chore(release) commit reaching main must not release again).
+    # workflow_dispatch: only from main.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        !startsWith(github.event.workflow_run.head_commit.message, 'chore(release):'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout the tested main commit with all tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.x'
+          cache: 'npm'
+
+      # A manual run has no CI run of its own; require CI to have passed on this commit.
+      - name: Require a successful CI run on this commit
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          count="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${SHA}&event=push&status=success" --jq '.total_count')"
+          if [[ "$count" -eq 0 ]]; then
+            echo "::error::CI has not passed on ${SHA} (push to main). Wait for CI, then run Release again."
+            exit 1
+          fi
+
+      - name: Compute the next version
+        id: version
+        env:
+          VERSION_OVERRIDE: ${{ inputs.version || '' }}
+        run: |
+          set -euo pipefail
+          latest="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+          # An automatic run for a commit the latest release already contains
+          # (a re-run, or a late CI run for an older commit) releases nothing.
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" && -n "$latest" ]] \
+            && git merge-base --is-ancestor "$SHA" "$latest"; then
+            echo "::notice::${SHA} is already in ${latest}; nothing to release."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version="$(node scripts/next-version.mjs --override "$VERSION_OVERRIDE")"
+          if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null; then
+            echo "::error::Tag v${version} already exists on origin."
+            exit 1
+          fi
+          echo "Releasing v${version} from ${SHA} (latest tag: ${latest:-none})"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set the version in every release file
+        if: steps.version.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: node scripts/set-version.mjs "$VERSION"
+
+      - name: Install dependencies
+        if: steps.version.outputs.skip == 'false'
+        run: npm ci
+
+      - name: Build (rebuilds hosts/orca/dist with the new version)
+        if: steps.version.outputs.skip == 'false'
+        run: npm run build
+
+      - name: Run unit tests
+        if: steps.version.outputs.skip == 'false'
+        run: npm run test:unit
+
+      - name: Setup Orca
+        if: steps.version.outputs.skip == 'false'
+        uses: ./.github/actions/setup-orca
+
+      - name: Validate, check and test the Orca plugin
+        if: steps.version.outputs.skip == 'false'
+        run: |
+          set -euo pipefail
+          orca plugin validate . --json
+          orca plugin check . --json
+          npm run test:orca
+
+      - name: Commit, tag and push the tag (not main)
+        if: steps.version.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- package.json package-lock.json orca-plugin.json \
+            hosts/orca/package.json hosts/vscode/package.json \
+            packages/core/package.json packages/protocol/package.json packages/ui/package.json
+          git add -A -- hosts/orca/dist
+          unexpected="$(git status --porcelain | grep -v '^[AMD] ' || true)"
+          if [[ -n "$unexpected" ]]; then
+            echo "::error::The release build left files outside the release set:"
+            echo "$unexpected"
+            exit 1
+          fi
+          git commit -m "chore(release): v${VERSION} [skip ci]"
+          git tag -a "v${VERSION}" -m "v${VERSION}"
+          git push origin "refs/tags/v${VERSION}"
+
+      - name: Create the GitHub release
+        if: steps.version.outputs.skip == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: gh release create "v${VERSION}" --verify-tag --generate-notes --title "v${VERSION}"
