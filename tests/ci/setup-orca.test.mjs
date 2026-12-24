@@ -243,6 +243,63 @@ test('setup-orca: a latest release without an uploaded deb fails naming the asse
   }
 });
 
+// The tag ends up in paths, URLs, $GITHUB_OUTPUT and the log, so anything but
+// vX.Y.Z must be rejected first. Assets match the bad tag, so only a check of the
+// tag itself can stop it.
+const MALFORMED_TAGS = {
+  // The second line would be read as the expected SHA-256.
+  'with a newline': [`v${VERSION}\n${'a'.repeat(64)}`, `v${VERSION}\n`],
+  'with a path traversal': [`v${VERSION}/../../../evil`, 'v../../evil'],
+  'with a workflow command': ['v::error::injected', `v${VERSION}\n::warning::injected`],
+  'that is not v-prefixed semver': [VERSION, 'v9.8', 'v09.8.7', 'v9.8.7.6', 'nightly', ''],
+};
+for (const flavor of ['deb', 'server']) {
+  for (const [kind, tags] of Object.entries(MALFORMED_TAGS)) {
+    test(`setup-orca: latest ${flavor} rejects a release tag ${kind}`, async (t) => {
+      for (const tag of tags) {
+        const deb = `orca-ide_${tag.replace(/^v/, '')}_amd64.deb`;
+        const assets = [releaseAsset(deb, DEB_SHA), releaseAsset(SERVER, SERVER_SHA)];
+        const result = await resolveLatest(t, [release({ tag_name: tag, assets })], flavor);
+        const shown = `tag ${JSON.stringify(tag)}`;
+        assert.notEqual(result.code, 0, `${shown} accepted: ${JSON.stringify(result.outputs)}`);
+        assert.deepEqual(result.outputs, {}, `${shown}: rejected only after writing outputs`);
+        assertFailedNaming(result, 'stablyai/orca', 'tag');
+        // The runner executes any log line that starts with "::".
+        assert.doesNotMatch(result.log, /^\s*::\w+::injected/m, `${shown}: command reached the log`);
+      }
+    });
+  }
+
+  test(`setup-orca: latest ${flavor} fails closed when the uploaded asset has no SHA-256 digest`, async (t) => {
+    const name = flavor === 'deb' ? DEB : SERVER;
+    for (const digest of [undefined, null, '', `sha512:${'a'.repeat(128)}`]) {
+      const assets = [{ ...releaseAsset(name, DEB_SHA), digest }];
+      const result = await resolveLatest(t, [release({ assets })], flavor);
+      assertFailedNaming(result, name, `v${VERSION}`, 'digest');
+      assert.deepEqual(result.outputs, {});
+    }
+  });
+
+  test(`setup-orca: the pinned ${flavor} resolves from orca-version.json without a request`, async (t) => {
+    const pin = JSON.parse(fs.readFileSync(path.join(ROOT, '.github/orca-version.json'), 'utf8'));
+    const asset = flavor === 'deb' ? `orca-ide_${pin.version}_amd64.deb` : SERVER;
+    for (const version of ['', pin.version, `v${pin.version}`]) {
+      // No server is running, so any request fails the step.
+      const result = await runStep(RESOLVE, {
+        temp: tempDir(t),
+        context: { 'inputs.version': version, 'inputs.flavor': flavor },
+      });
+      assertSucceeded(result);
+      assert.deepEqual(result.outputs, {
+        version: pin.version,
+        'expected-sha': flavor === 'deb' ? pin.debSha256 : pin.serverSha256,
+        'asset-name': asset,
+        'download-url': `https://github.com/stablyai/orca/releases/download/v${pin.version}/${asset}`,
+      });
+    }
+  });
+}
+
 // --- download ---------------------------------------------------------------
 
 test('setup-orca: the download retries a dropped connection', async (t) => {
@@ -256,6 +313,18 @@ test('setup-orca: a cached package with the wrong SHA-256 is downloaded again', 
   const result = await download(t, [DEB_BYTES], { cached: DEB_BYTES.subarray(0, 10) });
   assertSucceeded(result);
   assert.deepEqual(fs.readFileSync(result.file), DEB_BYTES);
+});
+
+// orca-version.json may hold uppercase hex: the CI contract and sha256sum -c allow it.
+test('setup-orca: an uppercase expected SHA-256 matches a fresh download and a cached one', async (t) => {
+  const expectedSha = DEB_SHA.toUpperCase();
+  const fresh = await download(t, [DEB_BYTES], { expectedSha });
+  assertSucceeded(fresh);
+  assert.equal(fresh.hits, 1);
+
+  const cached = await download(t, [DEB_BYTES], { expectedSha, cached: DEB_BYTES });
+  assertSucceeded(cached);
+  assert.equal(cached.hits, 0, 'a valid cached package must not be downloaded again');
 });
 
 test('setup-orca: a download that never matches its SHA-256 fails naming the asset', async (t) => {
