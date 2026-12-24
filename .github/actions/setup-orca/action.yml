@@ -77,7 +77,12 @@ runs:
             if (!data || typeof data !== "object" || typeof data.tag_name !== "string" || !Array.isArray(data.assets)) {
               fail("Latest release lookup for stablyai/orca did not return a GitHub release");
             }
-            const version = data.tag_name.replace(/^[vV]/, "");
+            // Reject before the tag is used in a version, asset name, URL, or log line.
+            // The pattern is anchored so a trailing newline is rejected.
+            if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(data.tag_name)) {
+              fail("Latest release lookup for stablyai/orca returned an invalid tag");
+            }
+            const version = data.tag_name.slice(1);
             const assetName = flavor === "deb"
               ? "orca-ide_" + version + "_amd64.deb"
               : "orca-server-linux-x64.tar.gz";
@@ -156,23 +161,24 @@ runs:
         ASSET_PATH="${CACHE_DIR}/${ASSET_NAME}"
         mkdir -p "$CACHE_DIR"
 
+        if [[ -n "$EXPECTED_SHA" ]]; then
+          EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')"
+        fi
+
         file_sha256() {
-          sha256sum "$1" | awk '{ print $1 }'
+          sha256sum "$1" | awk '{ print tolower($1) }'
         }
 
         is_package() {
           local path="$1"
           [[ -f "$path" && -s "$path" ]] || return 1
-          local prefix hex
-          prefix="$(head -c 16 "$path")"
-          if [[ "$prefix" == '<'* ]]; then
-            return 1
-          fi
+          local hex
+          hex="$(head -c 8 "$path" | od -An -tx1 | tr -d ' \n')"
           if [[ "$ASSET_NAME" == *.deb ]]; then
-            [[ "$prefix" == '!<arch>'* ]]
+            # ar archive magic: !<arch>\n
+            [[ "$hex" == 213c617263683e0a* ]]
           else
-            hex="$(head -c 2 "$path" | od -An -tx1 | tr -d ' \n')"
-            [[ "$hex" == "1f8b" ]]
+            [[ "$hex" == 1f8b* ]]
           fi
         }
 
