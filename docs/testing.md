@@ -201,8 +201,9 @@ These fail closed, so a wrong pin stops the run instead of installing an unverif
 
 - `setup-orca` stops if a pinned hash is missing or does not match the download.
 - `setup-orca` refuses an explicit `.deb` version other than the pinned one, because no checksum file covers it.
+- `setup-orca` takes the latest `.deb` and server hashes from the GitHub release asset `digest` and stops if that digest is missing or does not match the download.
 - The e2e harness rejects a malformed `version` or `serverSha256`.
 - The container build stops unless the tarball matches both `serverSha256` and the release's checksum file.
 - The CI contract tests reject a malformed `version` or `debSha256`.
 
-The exception is the nightly canary. It installs the latest `.deb` without a checksum to compare against, and logs a warning with the computed hash.
+The nightly canary uses the same check: it installs the latest `.deb` only after matching the SHA-256 from that release asset digest.

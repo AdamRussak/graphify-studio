@@ -55,19 +55,52 @@ runs:
           if [[ -n "$GH_TOKEN" ]]; then
             AUTH_HEADER=(-H "Authorization: Bearer $GH_TOKEN")
           fi
-          RELEASE_JSON="$(curl --retry 3 --fail -fsSL "${AUTH_HEADER[@]}" \
+          RELEASE_JSON_FILE="${RUNNER_TEMP}/orca-latest-release.json"
+          curl --retry 3 --retry-all-errors --fail -fsSL "${AUTH_HEADER[@]}" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/stablyai/orca/releases/latest")"
-          TAG_NAME="$(node -e "const data = JSON.parse(process.argv[1]); console.log(data.tag_name);" "$RELEASE_JSON")"
-          VERSION="${TAG_NAME#[vV]}"
-          if [[ "$INPUT_FLAVOR" == "server" ]]; then
-            SUMS_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
-            EXPECTED_SHA="$(curl --retry 3 --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
-            if [[ -z "$EXPECTED_SHA" ]]; then
-              echo "::error::Failed to find orca-server-linux-x64.tar.gz checksum in $SUMS_URL"
-              exit 1
-            fi
+            -o "$RELEASE_JSON_FILE" \
+            "https://api.github.com/repos/stablyai/orca/releases/latest"
+          if ! RESOLVED="$(node -e '
+            const fs = require("fs");
+            const file = process.argv[1];
+            const flavor = process.argv[2];
+            const fail = (message) => {
+              console.error("::error::" + message);
+              process.exit(1);
+            };
+            let data;
+            try {
+              data = JSON.parse(fs.readFileSync(file, "utf8"));
+            } catch {
+              fail("Latest release lookup for stablyai/orca did not return JSON");
+            }
+            if (!data || typeof data !== "object" || typeof data.tag_name !== "string" || !Array.isArray(data.assets)) {
+              fail("Latest release lookup for stablyai/orca did not return a GitHub release");
+            }
+            // Reject before the tag is used in a version, asset name, URL, or log line.
+            // The pattern is anchored so a trailing newline is rejected.
+            if (!/^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/.test(data.tag_name)) {
+              fail("Latest release lookup for stablyai/orca returned an invalid tag");
+            }
+            const version = data.tag_name.slice(1);
+            const assetName = flavor === "deb"
+              ? "orca-ide_" + version + "_amd64.deb"
+              : "orca-server-linux-x64.tar.gz";
+            const asset = data.assets.find((entry) => entry && entry.name === assetName && entry.state === "uploaded");
+            if (!asset) {
+              fail("Latest stablyai/orca release " + data.tag_name + " has no uploaded " + assetName);
+            }
+            const digest = typeof asset.digest === "string" ? asset.digest : "";
+            const match = /^sha256:([0-9a-fA-F]{64})$/.exec(digest);
+            if (!match) {
+              fail("Latest stablyai/orca release " + data.tag_name + " asset " + assetName + " is missing a sha256 digest");
+            }
+            process.stdout.write(version + "\n" + match[1].toLowerCase() + "\n");
+          ' "$RELEASE_JSON_FILE" "$INPUT_FLAVOR")"; then
+            exit 1
           fi
+          VERSION="$(printf '%s\n' "$RESOLVED" | sed -n '1p')"
+          EXPECTED_SHA="$(printf '%s\n' "$RESOLVED" | sed -n '2p')"
         else
           VERSION="${RAW_VERSION#[vV]}"
           if [[ "$VERSION" == "$PINNED_VERSION" ]]; then
@@ -78,7 +111,7 @@ runs:
             fi
           elif [[ "$INPUT_FLAVOR" == "server" ]]; then
             SUMS_URL="https://github.com/stablyai/orca/releases/download/v${VERSION}/orca-server-sha256sums.txt"
-            EXPECTED_SHA="$(curl --retry 3 --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
+            EXPECTED_SHA="$(curl --retry 3 --retry-all-errors --fail -fsSL "$SUMS_URL" | awk '$2 == "orca-server-linux-x64.tar.gz" { print $1 }')"
             if [[ -z "$EXPECTED_SHA" ]]; then
               echo "::error::Failed to find orca-server-linux-x64.tar.gz checksum in $SUMS_URL"
               exit 1
@@ -89,7 +122,7 @@ runs:
           fi
         fi
 
-        if [[ -z "$EXPECTED_SHA" && ! ( "$RAW_VERSION" == "latest" && "$INPUT_FLAVOR" == "deb" ) ]]; then
+        if [[ -z "$EXPECTED_SHA" ]]; then
           echo "::error::Missing expected SHA-256 for version=${VERSION}, flavor=${INPUT_FLAVOR}"
           exit 1
         fi
@@ -128,14 +161,53 @@ runs:
         ASSET_PATH="${CACHE_DIR}/${ASSET_NAME}"
         mkdir -p "$CACHE_DIR"
 
+        if [[ -n "$EXPECTED_SHA" ]]; then
+          EXPECTED_SHA="$(printf '%s' "$EXPECTED_SHA" | tr '[:upper:]' '[:lower:]')"
+        fi
+
+        file_sha256() {
+          sha256sum "$1" | awk '{ print tolower($1) }'
+        }
+
+        is_package() {
+          local path="$1"
+          [[ -f "$path" && -s "$path" ]] || return 1
+          local hex
+          hex="$(head -c 8 "$path" | od -An -tx1 | tr -d ' \n')"
+          if [[ "$ASSET_NAME" == *.deb ]]; then
+            # ar archive magic: !<arch>\n
+            [[ "$hex" == 213c617263683e0a* ]]
+          else
+            [[ "$hex" == 1f8b* ]]
+          fi
+        }
+
+        download_asset() {
+          curl --retry 3 --retry-all-errors --fail -fsSL -o "$ASSET_PATH" "$DOWNLOAD_URL"
+        }
+
+        if [[ -f "$ASSET_PATH" && -n "$EXPECTED_SHA" ]]; then
+          if [[ "$(file_sha256 "$ASSET_PATH")" != "$EXPECTED_SHA" ]]; then
+            rm -f "$ASSET_PATH"
+          fi
+        fi
+
         if [[ ! -f "$ASSET_PATH" ]]; then
-          curl --retry 3 --fail -fsSL -o "$ASSET_PATH" "$DOWNLOAD_URL"
+          download_asset
         fi
 
         if [[ -n "$EXPECTED_SHA" ]]; then
+          if [[ "$(file_sha256 "$ASSET_PATH")" != "$EXPECTED_SHA" ]]; then
+            echo "::error::SHA-256 mismatch for ${ASSET_NAME}"
+            exit 1
+          fi
           echo "${EXPECTED_SHA}  ${ASSET_PATH}" | sha256sum -c -
         else
-          COMPUTED_SHA="$(sha256sum "$ASSET_PATH" | awk '{ print $1 }')"
+          if ! is_package "$ASSET_PATH"; then
+            echo "::error::Downloaded ${ASSET_NAME} is not a package"
+            exit 1
+          fi
+          COMPUTED_SHA="$(file_sha256 "$ASSET_PATH")"
           echo "::warning::No published checksum for ${ASSET_NAME} (version=${VERSION}); computed SHA-256: ${COMPUTED_SHA}"
         fi
 
@@ -207,4 +279,13 @@ runs:
         PATH="${BIN_DIR}:${PATH}"
         echo "Resolved Orca CLI target: ${ORCA_TARGET}"
         echo "which orca: $(command -v orca)"
-        orca --version
+        set +e
+        VERSION_OUTPUT="$(orca --version 2>&1)"
+        VERSION_STATUS=$?
+        set -e
+        if [[ "$VERSION_STATUS" -ne 0 ]]; then
+          printf '%s\n' "$VERSION_OUTPUT"
+          echo "::error::Orca CLI orca-ide failed to run for version ${VERSION} (exit ${VERSION_STATUS})"
+          exit 1
+        fi
+        printf '%s\n' "$VERSION_OUTPUT"
